@@ -1,0 +1,27 @@
+[package]
+name = "trade-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+axum = "0.8"
+base64 = "0.23.1"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1.4.0"
+futures = "0.3"
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", features = ["json", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-socks = "0.5.3"
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }

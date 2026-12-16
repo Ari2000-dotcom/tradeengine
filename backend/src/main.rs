@@ -1,0 +1,352 @@
+mod basket;
+mod broker;
+mod db;
+mod engine;
+mod instruments;
+mod limits;
+mod stream;
+
+use anyhow::{bail, Context, Result};
+use axum::{extract::{Path, Query, Request, State}, http::{header, StatusCode}, middleware::{self, Next},
+    response::{IntoResponse, Response}, routing::{get, patch, post}, Json, Router};
+use db::{Account, Creds};
+use basket::BasketTicket;
+use engine::{Engine, Ticket};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, sync::{Arc, RwLock}};
+use instruments::{Kind, Master};
+use tower_http::services::ServeDir;
+
+type App = State<Arc<Engine>>;
+
+struct Instruments {
+    dir: PathBuf,
+    master: RwLock<Option<Arc<Master>>>,
+    last_error: RwLock<String>,
+    /// Only one download at a time.
+    loading: tokio::sync::Mutex<()>,
+}
+type Ins = State<Arc<Instruments>>;
+
+impl Instruments {
+    fn current(&self) -> Option<Arc<Master>> { self.master.read().unwrap().clone() }
+
+    async fn reload(&self, force: bool) -> Result<()> {
+        let _one = self.loading.lock().await;
+        let previous = self.current().map_or(0, |m| m.report.total);
+        match instruments::load(self.dir.clone(), db::today(), force, previous).await {
+            Ok(m) => {
+                tracing::info!("instruments {}: {} total, {} on both brokers, {} conflicts", m.date, m.report.total, m.report.both_brokers, m.report.conflicts);
+                *self.master.write().unwrap() = Some(Arc::new(m));
+                self.last_error.write().unwrap().clear();
+                Ok(())
+            }
+            Err(e) => {
+                *self.last_error.write().unwrap() = format!("{e:#}");
+                Err(e)
+            }
+        }
+    }
+}
+
+fn loaded(i: &Instruments) -> Result<Arc<Master>> {
+    i.current().context("instrument master is not loaded yet")
+}
+
+async fn instrument_status(State(i): Ins) -> Reply {
+    let m = i.current();
+    Ok(Json(json!({"date": m.as_ref().map(|m| &m.date), "stale": m.as_ref().is_none_or(|m| m.date != db::today()),
+        "report": m.as_ref().map(|m| &m.report), "error": *i.last_error.read().unwrap()})))
+}
+
+#[derive(Deserialize)]
+struct Search { q: String, exchange: Option<String>, kind: Option<Kind>, limit: Option<usize> }
+async fn instrument_search(State(i): Ins, Query(s): Query<Search>) -> Reply {
+    let m = loaded(&i)?;
+    Ok(Json(json!(m.search(&s.q, s.exchange.as_deref(), s.kind, s.limit.unwrap_or(20).min(200)))))
+}
+
+async fn instrument_get(State(i): Ins, Path(id): Path<String>) -> Reply {
+    let m = loaded(&i)?;
+    Ok(Json(json!(m.get(&id).context("unknown instrument id")?)))
+}
+
+async fn instrument_refresh(State(i): Ins) -> Reply {
+    i.reload(true).await?;
+    instrument_status(State(i)).await
+}
+struct Fail(anyhow::Error);
+impl<E: Into<anyhow::Error>> From<E> for Fail {
+    fn from(e: E) -> Self { Fail(e.into()) }
+}
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": self.0.to_string()}))).into_response()
+    }
+}
+type Reply = Result<Json<Value>, Fail>;
+
+/// The account list only says whether a secret is saved. `secrets` returns one account's values on request.
+fn public(a: &Account) -> Value {
+    let login_url = (a.broker == "zerodha").then(|| format!("https://kite.zerodha.com/connect/login?v=3&api_key={}", a.creds.api_key));
+    json!({"id": a.id, "name": a.name, "broker": a.broker, "client_id": a.client_id, "multiplier": a.multiplier,
+        "enabled": a.enabled, "static_ip": a.static_ip, "family_group": a.family_group, "logged_in": a.logged_in(), "login_url": login_url,
+        "fake_funds": a.creds.fake_funds, "has_api_key": !a.creds.api_key.is_empty(), "has_api_secret": !a.creds.api_secret.is_empty(),
+        "has_pin": !a.creds.pin.is_empty(), "has_proxy_url": !a.proxy_url.is_empty()})
+}
+
+async fn list_accounts(State(e): App) -> Reply {
+    Ok(Json(json!({"live": e.brokers.live, "accounts": e.db.accounts()?.iter().map(public).collect::<Vec<_>>()})))
+}
+
+async fn secrets(State(e): App, Path(id): Path<i64>) -> Result<impl IntoResponse, Fail> {
+    let a = e.db.account(id)?;
+    tracing::info!("credentials of account {id} shown");
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({"proxy_url": a.proxy_url, "api_key": a.creds.api_key,
+        "api_secret": a.creds.api_secret, "pin": a.creds.pin}))))
+}
+
+#[derive(Deserialize)]
+struct Seen { orders: Option<u64>, accounts: Option<u64>, positions: Option<u64> }
+
+/// Everything the screen shows. Waits until something differs from what the browser has (long poll),
+/// then returns only the sections that changed.
+async fn snapshot(State((e, i)): Both, Query(seen): Query<Seen>) -> Reply {
+    let mut revs = e.db.revisions();
+    let stale = |r: &db::Revs| seen.orders != Some(r.orders) || seen.accounts != Some(r.accounts) || seen.positions != Some(r.positions);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), revs.wait_for(stale)).await;
+    // Counters are read before the data, so a change made in between is sent again next time.
+    let now = *revs.borrow();
+    let mut out = json!({"rev": now, "live": e.brokers.live});
+    if seen.accounts != Some(now.accounts) {
+        out["accounts"] = e.db.accounts()?.iter().map(public).collect();
+    }
+    if seen.orders != Some(now.orders) {
+        let changed = e.db.changed_since(seen.orders);
+        let mut orders = e.db.orders()?;
+        out["alerts"] = json!(basket::alerts(&orders)); // needs every order
+        if let Some(ids) = &changed { orders.retain(|o| ids.contains(&o.id)); }
+        out["orders_partial"] = json!(changed.is_some());
+        out["orders"] = json!(orders);
+    }
+    if seen.positions != Some(now.positions) {
+        let mut holdings = e.holdings.lock().unwrap().clone();
+        if let Some(master) = i.current() {
+            for p in holdings.values_mut().flat_map(|h| &mut h.positions) {
+                p.lot_size = master.lot_size(&p.exchange, &p.symbol);
+            }
+        }
+        out["positions"] = json!(holdings);
+    }
+    Ok(Json(out))
+}
+
+async fn refresh_positions(State(e): App) -> Reply {
+    e.refresh_positions()?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct NewAccount {
+    name: String, broker: String, client_id: String, multiplier: f64,
+    #[serde(default)] static_ip: String, #[serde(default)] family_group: String, #[serde(default)] proxy_url: String,
+    #[serde(default)] creds: Creds,
+    enabled: Option<bool>,
+}
+
+fn check_multiplier(m: f64) -> Result<()> {
+    if !(m.is_finite() && m > 0.0 && m <= 1000.0) { bail!("multiplier must be between 0 and 1000"); }
+    Ok(())
+}
+
+async fn add_account(State(e): App, Json(n): Json<NewAccount>) -> Reply {
+    check_multiplier(n.multiplier)?;
+    if !["fake", "zerodha", "angel"].contains(&n.broker.as_str()) { return Err(anyhow::anyhow!("unknown broker").into()); }
+    if n.name.trim().is_empty() || n.client_id.trim().is_empty() { return Err(anyhow::anyhow!("name and client id are required").into()); }
+    let id = e.db.add_account(&Account { id: 0, name: n.name.trim().into(), broker: n.broker, client_id: n.client_id.trim().into(),
+        multiplier: n.multiplier, enabled: n.enabled.unwrap_or(true), static_ip: n.static_ip.trim().into(), family_group: n.family_group.trim().into(),
+        proxy_url: n.proxy_url.trim().into(), creds: n.creds, session: String::new(), session_day: String::new() })?;
+    Ok(Json(json!({"id": id})))
+}
+
+/// One or more fields of an account; missing fields are left as they are.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    name: Option<String>, broker: Option<String>, client_id: Option<String>, multiplier: Option<f64>, enabled: Option<bool>,
+    static_ip: Option<String>, family_group: Option<String>, proxy_url: Option<String>,
+    api_key: Option<String>, api_secret: Option<String>, pin: Option<String>, fake_funds: Option<f64>,
+}
+
+async fn change_account(State(e): App, Path(id): Path<i64>, Json(c): Json<Change>) -> Reply {
+    e.db.edit_account(id, |a| {
+        let trimmed = |v: String| v.trim().to_string();
+        if let Some(v) = c.name.map(trimmed) { if v.is_empty() { bail!("name cannot be empty"); } a.name = v; }
+        if let Some(v) = c.client_id.map(trimmed) { if v.is_empty() { bail!("client id cannot be empty"); } a.client_id = v; }
+        if let Some(v) = c.broker { if !["fake", "zerodha", "angel"].contains(&v.as_str()) { bail!("broker must be fake, zerodha or angel"); } a.broker = v; }
+        if let Some(v) = c.multiplier { check_multiplier(v)?; a.multiplier = v; }
+        if let Some(v) = c.enabled { a.enabled = v; }
+        if let Some(v) = c.static_ip.map(trimmed) {
+            if !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() { bail!("static IP is not a valid IP address"); }
+            a.static_ip = v;
+        }
+        if let Some(v) = c.family_group.map(trimmed) { a.family_group = v; }
+        if let Some(v) = c.proxy_url.map(trimmed) { a.proxy_url = v; }
+        if let Some(v) = c.api_key.map(trimmed) { a.creds.api_key = v; }
+        if let Some(v) = c.api_secret.map(trimmed) { a.creds.api_secret = v; }
+        if let Some(v) = c.pin.map(trimmed) { a.creds.pin = v; }
+        if let Some(v) = c.fake_funds { if !(v.is_finite() && v >= 0.0) { bail!("funds cannot be negative"); } a.creds.fake_funds = v; }
+        Ok(())
+    })?;
+    Ok(Json(json!({})))
+}
+async fn remove_account(State(e): App, Path(id): Path<i64>) -> Reply {
+    e.db.delete_account(id)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Login { #[serde(default)] code: String }
+async fn login(State(e): App, Path(id): Path<i64>, Json(l): Json<Login>) -> Reply {
+    let account = e.db.account(id)?;
+    // Accounts are saved field by field, so the full static IP rule is checked here before first use.
+    let others: Vec<Account> = e.db.accounts()?.into_iter().filter(|a| a.id != id).collect();
+    db::check_ip_rule(&others, &account)?;
+    let token = e.brokers.login(&account, l.code.trim()).await?;
+    if token.is_empty() { return Err(anyhow::anyhow!("broker returned no session").into()); }
+    e.db.set_session(id, &token)?;
+    Ok(Json(json!({})))
+}
+
+type Both = State<(Arc<Engine>, Arc<Instruments>)>;
+
+async fn preview(State((e, i)): Both, Json(t): Json<Ticket>) -> Reply {
+    let master = loaded(&i)?;
+    let instrument = master.get(&t.instrument_id).context("unknown instrument id")?.clone();
+    let (plan_id, lines) = e.preview(t, instrument.clone(), master.date == db::today()).await?;
+    Ok(Json(json!({"plan_id": plan_id, "instrument": instrument, "lines": lines})))
+}
+#[derive(Deserialize)]
+struct Send { plan_id: String }
+async fn send(State(e): App, Json(s): Json<Send>) -> Reply {
+    Ok(Json(json!({"orders": e.send(&s.plan_id).await?})))
+}
+async fn orders(State(e): App) -> Reply {
+    Ok(Json(json!(e.db.orders()?)))
+}
+async fn refresh(State(e): App) -> Reply {
+    Ok(Json(json!({"errors": e.refresh().await?})))
+}
+#[derive(Deserialize)]
+struct Bulk { batch: Option<String>, price: Option<f64>, #[serde(default)] trigger_price: f64, #[serde(default)] stops: bool }
+async fn cancel(State(e): App, Json(b): Json<Bulk>) -> Reply {
+    Ok(Json(json!({"errors": e.bulk(b.batch.as_deref(), None, b.stops && b.batch.is_some()).await?})))
+}
+async fn modify(State((e, i)): Both, Json(b): Json<Bulk>) -> Reply {
+    let (Some(batch), Some(price)) = (b.batch.as_deref(), b.price) else { return Err(anyhow::anyhow!("batch and price are required").into()) };
+    let order = e.db.orders()?.into_iter().find(|o| o.batch == batch).context("batch not found")?;
+    let master = loaded(&i)?;
+    let instrument = master.get(&order.instrument_id).context("instrument is no longer listed")?;
+    engine::check_price(instrument, price)?;
+    if order.order_type == "SL" { engine::check_price(instrument, b.trigger_price)?; }
+    Ok(Json(json!({"errors": e.bulk(Some(batch), Some((price, b.trigger_price)), false).await?})))
+}
+
+async fn basket_preview(State((e, i)): Both, Json(t): Json<BasketTicket>) -> Reply {
+    let master = loaded(&i)?;
+    let instruments = t.legs.iter().map(|l| master.get(&l.instrument_id).cloned().context("unknown instrument id"))
+        .collect::<Result<Vec<_>>>()?;
+    let (plan_id, lines) = e.preview_basket(t, instruments, master.date == db::today()).await?;
+    Ok(Json(json!({"plan_id": plan_id, "lines": lines})))
+}
+async fn basket_send(State(e): App, Json(s): Json<Send>) -> Reply {
+    Ok(Json(json!({"orders": e.send_basket(&s.plan_id).await?})))
+}
+#[derive(Deserialize)]
+struct Batch { batch: String }
+async fn retry_stops(State(e): App, Json(b): Json<Batch>) -> Reply {
+    Ok(Json(json!({"orders": e.retry_stops(&b.batch).await?})))
+}
+async fn alerts(State(e): App) -> Reply {
+    Ok(Json(json!(basket::alerts(&e.db.orders()?))))
+}
+
+async fn auth(State(expected): State<Arc<[u8]>>, req: Request, next: Next) -> Response {
+    let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    // Compare digests so timing does not reveal the password.
+    match given {
+        Some(t) if Sha256::digest(t.as_bytes())[..] == expected[..] => next.run(req).await,
+        _ => (StatusCode::UNAUTHORIZED, Json(json!({"error": "wrong app password"}))).into_response(),
+    }
+}
+
+fn env(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let token = std::env::var("APP_TOKEN").context("APP_TOKEN is required")?;
+    if token.len() < 12 { bail!("APP_TOKEN must be at least 12 characters"); }
+    let key = hex::decode(std::env::var("MASTER_KEY").context("MASTER_KEY is required")?).context("MASTER_KEY must be hex")?;
+    let live = env("LIVE_TRADING", "false") == "true";
+    let ins = Arc::new(Instruments { dir: env("INSTRUMENT_DIR", "data/instruments").into(), master: Default::default(),
+        last_error: Default::default(), loading: Default::default() });
+    // Load in the background, and pick up the new files each morning after 08:30 IST.
+    let daily = ins.clone();
+    tokio::spawn(async move {
+        loop {
+            let ist = chrono::FixedOffset::east_opt(19_800).unwrap();
+            let now = chrono::Utc::now().with_timezone(&ist).format("%H:%M").to_string();
+            let due = daily.current().is_none_or(|m| m.date != db::today() && now.as_str() >= "08:30");
+            if due {
+                if let Err(e) = daily.reload(false).await { tracing::error!("instrument load failed: {e:#}"); }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
+    let mut engine = Engine::new(
+        db::Db::open(&env("DB_PATH", "trade.db"), &key)?,
+        broker::Brokers::new(live, env("IP_CHECK_URL", "https://api.ipify.org"), env("SERVER_MAC", "")),
+    );
+    Arc::get_mut(&mut engine).expect("not shared yet").angel_commodity = env("ANGEL_COMMODITY", "false") == "true";
+    // Fills and stop-losses are handled whether or not a browser is open.
+    tokio::spawn(engine.clone().watch());
+    tokio::spawn(stream::supervise(engine.clone()));
+    let digest: Arc<[u8]> = Sha256::digest(token.as_bytes()).to_vec().into();
+    let api = Router::new()
+        .route("/accounts", get(list_accounts).post(add_account))
+        .route("/accounts/{id}", patch(change_account).delete(remove_account))
+        .route("/accounts/{id}/secrets", get(secrets))
+        .route("/positions/refresh", post(refresh_positions))
+        .route("/accounts/{id}/login", post(login))
+        .route("/send", post(send))
+        .route("/orders", get(orders))
+        .route("/refresh", post(refresh))
+        .route("/cancel", post(cancel))
+        .route("/basket/send", post(basket_send))
+        .route("/basket/retry-stops", post(retry_stops))
+        .route("/alerts", get(alerts))
+        .with_state(engine.clone())
+        .merge(Router::new()
+            .route("/snapshot", get(snapshot))
+            .route("/preview", post(preview))
+            .route("/basket/preview", post(basket_preview))
+            .route("/modify", post(modify))
+            .with_state((engine, ins.clone())))
+        .merge(Router::new()
+            .route("/instruments", get(instrument_search))
+            .route("/instruments/status", get(instrument_status))
+            .route("/instruments/refresh", post(instrument_refresh))
+            .route("/instruments/{id}", get(instrument_get))
+            .with_state(ins.clone()))
+        .layer(middleware::from_fn_with_state(digest, auth));
+    let app = Router::new().nest("/api", api).fallback_service(ServeDir::new(env("STATIC_DIR", "../frontend/dist")));
+    let bind = env("BIND", "127.0.0.1:8080");
+    tracing::info!("listening on http://{bind}  live trading: {live}");
+    axum::serve(tokio::net::TcpListener::bind(&bind).await?, app).await?;
+    Ok(())
+}
