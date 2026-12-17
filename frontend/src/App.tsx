@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Alert, Button, Chip, IconButton, Paper, TextField, Tooltip } from "@mui/material";
 import BlockIcon from "@mui/icons-material/Block";
 import LogoutIcon from "@mui/icons-material/Logout";
+import MenuBookOutlinedIcon from "@mui/icons-material/MenuBookOutlined";
 import NotificationsNoneIcon from "@mui/icons-material/NotificationsNone";
 import PeopleAltOutlinedIcon from "@mui/icons-material/PeopleAltOutlined";
 import ReceiptLongOutlinedIcon from "@mui/icons-material/ReceiptLongOutlined";
@@ -9,6 +10,7 @@ import SwapVertIcon from "@mui/icons-material/SwapVert";
 import TableChartOutlinedIcon from "@mui/icons-material/TableChartOutlined";
 import WalletOutlinedIcon from "@mui/icons-material/AccountBalanceWalletOutlined";
 import { api, FINAL, useSnapshot, type Alert as Warning } from "./api";
+import Books from "./Books";
 import Clients from "./Clients";
 import Orders from "./Orders";
 import Positions from "./Positions";
@@ -24,7 +26,7 @@ const alertColumns: Column<Warning & { n: number }>[] = [
 ];
 const alertId = (a: { n: number }) => a.n;
 
-type Tab = "trade" | "orders" | "positions" | "clients" | "alerts";
+type Tab = "trade" | "orders" | "positions" | "books" | "clients" | "alerts";
 
 export default function App() {
   const [signedIn, setSignedIn] = useState(!!sessionStorage.getItem("token"));
@@ -36,7 +38,7 @@ export default function App() {
 
   const signOut = useCallback((why = "") => { sessionStorage.removeItem("token"); setSignedIn(false); setMessage(why); }, []);
   const { data, online, ready } = useSnapshot(signedIn, signOut);
-  const { live, accounts, orders, alerts, positions } = data;
+  const { live, accounts, orders, alerts, positions, streams } = data;
 
   const run: Run = useCallback(async (work) => {
     setBusy(true); setMessage("");
@@ -74,6 +76,7 @@ export default function App() {
     { id: "trade", label: "Trade", icon: <SwapVertIcon /> },
     { id: "orders", label: "Order book", icon: <ReceiptLongOutlinedIcon />, count: orders.length },
     { id: "positions", label: "Positions", icon: <WalletOutlinedIcon /> },
+    { id: "books", label: "Broker books", icon: <MenuBookOutlinedIcon /> },
     { id: "clients", label: "Clients", icon: <PeopleAltOutlinedIcon />, count: accounts.length },
     { id: "alerts", label: "Alerts", icon: <NotificationsNoneIcon />, count: alerts.length, bad: alerts.length > 0 },
   ];
@@ -84,7 +87,8 @@ export default function App() {
       <header>
         <TableChartOutlinedIcon color="primary" />
         <h1>Trade Executor</h1>
-        <Chip size="small" variant={live ? "filled" : "outlined"} color={live ? "error" : "default"} label={live ? "LIVE TRADING" : "Test mode: fake accounts only"} />
+        <Chip size="small" variant={live ? "filled" : "outlined"} color={live ? "error" : "default"} label={live ? "LIVE TRADING" : "Viewing only: real-account orders are off"}
+          title={live ? undefined : "Real clients can log in and you can see their positions and books. Only fake clients can place orders. To allow real orders, set LIVE_TRADING=true in .env and restart."} />
         <span className={"link" + (online ? "" : " down")} role="status">{online ? "Connected" : ready ? "Connection lost. Retrying…" : "Connecting…"}</span>
         <span className="space" />
         <span className="note">{open} open orders</span>
@@ -104,7 +108,8 @@ export default function App() {
       <main>
         {panel("trade", <Trade accountIds={selected} totalAccounts={accounts.length} busy={busy} run={run} onChooseClients={() => setTab("clients")} />)}
         {panel("orders", <Orders orders={orders} busy={busy} run={run} onError={setMessage} />)}
-        {panel("positions", <Positions visible={tab === "positions"} accounts={accounts} holdings={positions} onError={setMessage} />)}
+        {panel("positions", <Positions visible={tab === "positions"} accounts={accounts} holdings={positions} streams={streams} onError={setMessage} />)}
+        {panel("books", <Books visible={tab === "books"} accounts={accounts} streams={streams} onError={setMessage} />)}
         {panel("clients", <Clients accounts={accounts} off={off} setOff={exclude} busy={busy} run={run} onError={setMessage} />)}
         {panel("alerts", <Sheet name="alerts" columns={alertColumns} rows={alertRows} rowId={alertId} empty="Nothing needs attention." toolbar={<strong>Alerts</strong>} />)}
       </main>
@@ -120,7 +125,7 @@ export default function App() {
       {/* Shown in dark mode, as VS Code's status bar; it turns red when trading is live. */}
       <footer className={"statusbar" + (live ? " live" : "")}>
         <span role="status">{online ? "Connected" : ready ? "Connection lost. Retrying…" : "Connecting…"}</span>
-        <span>{live ? "LIVE TRADING" : "Test mode"}</span>
+        <span>{live ? "LIVE TRADING" : "Viewing only"}</span>
         <span>{open} open orders</span>
         <button type="button" onClick={() => setTab("alerts")}><NotificationsNoneIcon />{alerts.length} alerts</button>
         <span className="space" />

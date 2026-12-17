@@ -70,7 +70,7 @@ pub fn parse(broker: &str, message: &str) -> Option<BrokerOrder> {
     (!order.order_id.is_empty() && !order.status.is_empty()).then_some(order)
 }
 
-async fn run(engine: &Engine, a: &Account) -> Result<()> {
+async fn run(engine: &Arc<Engine>, a: &Account) -> Result<()> {
     let (host, url) = if a.broker == "zerodha" {
         let url = reqwest::Url::parse_with_params("wss://ws.kite.trade/", [("api_key", &a.creds.api_key), ("access_token", &a.session)])?;
         ("ws.kite.trade", url.to_string())
@@ -79,9 +79,13 @@ async fn run(engine: &Engine, a: &Account) -> Result<()> {
     };
     let mut request = url.into_client_request()?;
     if a.broker == "angel" {
-        request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", a.session))?);
+        request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", a.jwt()))?);
     }
     let connect = async {
+        // Order updates are read-only, so a client with no proxy connects straight from this computer.
+        if a.proxy_url.is_empty() {
+            return anyhow::Ok(tokio_tungstenite::connect_async(request).await?.0);
+        }
         let tcp = tunnel(&a.proxy_url, host).await?;
         tcp.set_nodelay(true)?;
         // Certificates are verified (the default).
@@ -89,6 +93,9 @@ async fn run(engine: &Engine, a: &Account) -> Result<()> {
     };
     let mut socket = tokio::time::timeout(Duration::from_secs(10), connect).await.context("stream connect timed out")??;
     tracing::info!("{}: live order updates connected", a.name);
+    engine.order_streams.lock().unwrap().insert(a.id);
+    engine.db.positions_changed();
+    engine.db.books_changed();
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     let mut heard = tokio::time::Instant::now();
     loop {
@@ -97,7 +104,12 @@ async fn run(engine: &Engine, a: &Account) -> Result<()> {
                 let message = message.ok_or_else(|| anyhow!("stream closed"))??;
                 heard = tokio::time::Instant::now();
                 if let Message::Text(t) = message {
-                    if let Some(update) = parse(&a.broker, &t) { engine.apply_update(a.id, &update)?; }
+                    if let Some(update) = parse(&a.broker, &t) {
+                        engine.apply_update(a.id, &update)?;
+                        // Any order of this client moved, whoever placed it: reload the books and the positions now.
+                        engine.db.books_changed();
+                        let _ = engine.refresh_positions();
+                    }
                 }
             }
             _ = ping.tick() => {
@@ -126,7 +138,11 @@ pub async fn supervise(engine: Arc<Engine>) {
             let engine = engine.clone();
             let session = a.session.clone();
             running.insert(a.id, (session, tokio::spawn(async move {
-                if let Err(e) = run(&engine, &a).await { tracing::warn!("{}: live updates stopped, polling instead: {e}", a.name); }
+                let result = run(&engine, &a).await;
+                engine.order_streams.lock().unwrap().remove(&a.id);
+                engine.db.positions_changed();
+                engine.db.books_changed();
+                if let Err(e) = result { tracing::warn!("{}: live updates stopped, polling instead: {e}", a.name); }
                 tokio::time::sleep(Duration::from_secs(5)).await; // back off before the supervisor retries
             })));
         }

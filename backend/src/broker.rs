@@ -40,8 +40,19 @@ pub struct Position {
     pub pnl: Option<f64>,
     /// Rupees per unit of price and quantity; 1 except where the broker says otherwise (Zerodha commodities).
     pub multiplier: f64,
+    /// The broker's id for the contract; Angel One's live price feed needs it.
+    #[serde(default)]
+    pub token: String,
     /// Filled in from the instrument list when shown.
     pub lot_size: Option<i64>,
+}
+
+/// One line of the broker's own order book or trade book, the same shape for both brokers.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BookRow {
+    pub time: String, pub symbol: String, pub exchange: String, pub product: String, pub side: String, pub order_type: String,
+    pub quantity: i64, pub filled: i64, pub price: f64, pub avg_price: f64, pub status: String,
+    pub order_id: String, pub trade_id: String, pub message: String,
 }
 
 pub struct Brokers {
@@ -51,6 +62,9 @@ pub struct Brokers {
     pub ip_check_url: String,
     pub server_mac: String,
     pub limits: Limiter,
+    /// For clients with no proxy: one plain client for login and read-only calls, and this computer's public IP.
+    direct: std::sync::OnceLock<Client>,
+    own_ip: Mutex<String>,
 }
 
 fn num(v: &Value) -> f64 {
@@ -71,7 +85,11 @@ fn kite_product(angel: &str) -> String {
 
 impl Brokers {
     pub fn new(live: bool, ip_check_url: String, server_mac: String) -> Self {
-        Self { clients: Default::default(), fake: Default::default(), live, ip_check_url, server_mac, limits: Default::default() }
+        // Angel One's login asks for this computer's MAC address. Use the one in .env, or read it from the network card.
+        let server_mac = if server_mac.trim().is_empty() {
+            mac_address::get_mac_address().ok().flatten().map(|m| m.to_string()).unwrap_or_default()
+        } else { server_mac };
+        Self { clients: Default::default(), fake: Default::default(), live, ip_check_url, server_mac, limits: Default::default(), direct: Default::default(), own_ip: Default::default() }
     }
 
     /// One long-lived HTTP client per account, locked to that account's proxy.
@@ -84,7 +102,7 @@ impl Brokers {
             }
         }
         if a.proxy_url.is_empty() {
-            bail!("no proxy configured; refusing to use the server's own IP");
+            bail!("needs a proxy URL and static IP to trade or read positions (logging in works without them)");
         }
         let c = Client::builder()
             .proxy(Proxy::all(&a.proxy_url).context("invalid proxy URL")?)
@@ -111,33 +129,73 @@ impl Brokers {
         Ok(())
     }
 
+    /// The plain client with no proxy. Only login and read-only calls (positions, order status) may use it.
+    fn direct_client(&self) -> Result<Client> {
+        if let Some(c) = self.direct.get() { return Ok(c.clone()); }
+        let c = Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10)).pool_idle_timeout(Duration::from_secs(300)).build()?;
+        Ok(self.direct.get_or_init(|| c).clone())
+    }
+
+    /// Read-only calls go through the client's proxy when it has one, else straight from this computer.
+    fn read_client(&self, a: &Account) -> Result<Client> {
+        if a.proxy_url.is_empty() { self.direct_client() } else { self.client(a) }
+    }
+
     fn kite(&self, a: &Account, method: Method, path: &str) -> Result<RequestBuilder> {
-        Ok(self.client(a)?.request(method, format!("{KITE}{path}"))
+        self.kite_via(self.client(a)?, a, method, path)
+    }
+
+    fn kite_read(&self, a: &Account, method: Method, path: &str) -> Result<RequestBuilder> {
+        self.kite_via(self.read_client(a)?, a, method, path)
+    }
+
+    fn kite_via(&self, c: Client, a: &Account, method: Method, path: &str) -> Result<RequestBuilder> {
+        Ok(c.request(method, format!("{KITE}{path}"))
             .header("X-Kite-Version", "3")
             .header("Authorization", format!("token {}:{}", a.creds.api_key, a.session)))
     }
 
     fn angel(&self, a: &Account, method: Method, path: &str) -> Result<RequestBuilder> {
-        let mut req = self.client(a)?.request(method, format!("{ANGEL}{path}"))
+        self.angel_via(self.client(a)?, a, &a.static_ip, method, path)
+    }
+
+    fn angel_read(&self, a: &Account, method: Method, path: &str) -> Result<RequestBuilder> {
+        let ip = if a.static_ip.is_empty() { self.own_ip.lock().unwrap().clone() } else { a.static_ip.clone() };
+        self.angel_via(self.read_client(a)?, a, &ip, method, path)
+    }
+
+    fn angel_via(&self, c: Client, a: &Account, public_ip: &str, method: Method, path: &str) -> Result<RequestBuilder> {
+        let mut req = c.request(method, format!("{ANGEL}{path}"))
             .header("Content-Type", "application/json").header("Accept", "application/json")
             .header("X-UserType", "USER").header("X-SourceID", "WEB")
-            .header("X-ClientLocalIP", "127.0.0.1").header("X-ClientPublicIP", &a.static_ip)
+            .header("X-ClientLocalIP", "127.0.0.1").header("X-ClientPublicIP", public_ip)
             .header("X-MACAddress", &self.server_mac).header("X-PrivateKey", &a.creds.api_key);
         if !a.session.is_empty() {
-            req = req.bearer_auth(&a.session);
+            req = req.bearer_auth(a.jwt());
         }
         Ok(req)
     }
 
     /// Zerodha: `code` is the request_token. Angel One: `code` is the current TOTP.
+    ///
+    /// A client with no proxy logs in straight from this computer. That session cannot trade:
+    /// every order and position call still needs the client's proxy and static IP.
     pub async fn login(&self, a: &Account, code: &str) -> Result<String> {
-        self.verify_ip(a).await?;
+        let direct = a.broker != "fake" && a.proxy_url.is_empty();
+        let c = if direct {
+            tracing::warn!("account {} logs in without a proxy; it can log in but not trade", a.id);
+            self.direct_client()?
+        } else {
+            self.verify_ip(a).await?;
+            self.client(a)?
+        };
         self.limits.acquire(&a.broker, a.id, Api::Login).await?;
         match a.broker.as_str() {
             "fake" => Ok("fake-session".into()),
             "zerodha" => {
                 let checksum = hex::encode(Sha256::digest(format!("{}{}{}", a.creds.api_key, code, a.creds.api_secret)));
-                let req = self.client(a)?.post(format!("{KITE}/session/token")).header("X-Kite-Version", "3")
+                let req = c.post(format!("{KITE}/session/token")).header("X-Kite-Version", "3")
                     .form(&[("api_key", a.creds.api_key.as_str()), ("request_token", code), ("checksum", &checksum)]);
                 let data = reply(req).await.map_err(describe)?;
                 if text(&data["user_id"]) != a.client_id {
@@ -147,14 +205,24 @@ impl Brokers {
             }
             "angel" => {
                 if self.server_mac.is_empty() {
-                    bail!("set SERVER_MAC before using Angel One");
+                    bail!("could not read this computer's MAC address; set SERVER_MAC in .env");
                 }
                 let mut fresh = a.clone();
                 fresh.session.clear();
-                let req = self.angel(&fresh, Method::POST, "/rest/auth/angelbroking/user/v1/loginByPassword")?
+                // Angel wants a public IP in the header. Without a registered one, use this computer's own.
+                let mut public_ip = a.static_ip.clone();
+                if public_ip.is_empty() {
+                    if let Ok(r) = c.get(&self.ip_check_url).send().await {
+                        public_ip = r.text().await.unwrap_or_default().trim().to_string();
+                        *self.own_ip.lock().unwrap() = public_ip.clone();
+                    }
+                }
+                let req = self.angel_via(c, &fresh, &public_ip, Method::POST, "/rest/auth/angelbroking/user/v1/loginByPassword")?
                     .json(&json!({"clientcode": a.client_id, "password": a.creds.pin, "totp": code}));
                 let data = reply(req).await.map_err(describe)?;
-                Ok(text(&data["jwtToken"]))
+                let (jwt, feed) = (text(&data["jwtToken"]), text(&data["feedToken"]));
+                // The feed token goes with the session so the live price feed survives a restart.
+                Ok(if feed.is_empty() { jwt } else { format!("{jwt}|{feed}") })
             }
             other => bail!("unknown broker {other}"),
         }
@@ -321,9 +389,9 @@ impl Brokers {
         }
         let zerodha = a.broker == "zerodha";
         let req = if zerodha {
-            self.kite(a, Method::GET, "/orders")?
+            self.kite_read(a, Method::GET, "/orders")?
         } else {
-            self.angel(a, Method::GET, "/rest/secure/angelbroking/order/v1/getOrderBook")?
+            self.angel_read(a, Method::GET, "/rest/secure/angelbroking/order/v1/getOrderBook")?
         };
         let data = reply(req).await.map_err(describe)?;
         Ok(data.as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|r| BrokerOrder {
@@ -334,6 +402,64 @@ impl Brokers {
             avg_price: num(&r[if zerodha { "average_price" } else { "averageprice" }]),
             message: text(&r[if zerodha { "status_message" } else { "text" }]),
         }).collect())
+    }
+
+    /// The broker's own order book for today, whoever placed the orders (this app, the broker's app or website).
+    pub async fn broker_orders(&self, a: &Account) -> Result<Vec<BookRow>> {
+        self.limits.acquire(&a.broker, a.id, Api::OrderBook).await?;
+        let zerodha = a.broker == "zerodha";
+        let req = match a.broker.as_str() {
+            "fake" => return Ok(vec![]),
+            "zerodha" => self.kite_read(a, Method::GET, "/orders")?,
+            _ => self.angel_read(a, Method::GET, "/rest/secure/angelbroking/order/v1/getOrderBook")?,
+        };
+        let data = reply(req).await.map_err(describe)?;
+        let mut rows: Vec<BookRow> = data.as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|r| BookRow {
+            time: text(&r[if zerodha { "order_timestamp" } else { "updatetime" }]),
+            symbol: text(&r["tradingsymbol"]), exchange: text(&r["exchange"]),
+            product: text(&r[if zerodha { "product" } else { "producttype" }]),
+            side: text(&r[if zerodha { "transaction_type" } else { "transactiontype" }]).to_uppercase(),
+            order_type: text(&r[if zerodha { "order_type" } else { "ordertype" }]),
+            quantity: num(&r["quantity"]) as i64,
+            filled: num(&r[if zerodha { "filled_quantity" } else { "filledshares" }]) as i64,
+            price: num(&r["price"]),
+            avg_price: num(&r[if zerodha { "average_price" } else { "averageprice" }]),
+            status: text(&r["status"]).to_uppercase(),
+            order_id: text(&r[if zerodha { "order_id" } else { "orderid" }]),
+            trade_id: String::new(),
+            message: text(&r[if zerodha { "status_message" } else { "text" }]),
+        }).collect();
+        rows.reverse(); // newest first
+        Ok(rows)
+    }
+
+    /// The broker's own trade book for today: each fill.
+    pub async fn broker_trades(&self, a: &Account) -> Result<Vec<BookRow>> {
+        self.limits.acquire(&a.broker, a.id, Api::OrderBook).await?;
+        let zerodha = a.broker == "zerodha";
+        let req = match a.broker.as_str() {
+            "fake" => return Ok(vec![]),
+            "zerodha" => self.kite_read(a, Method::GET, "/trades")?,
+            _ => self.angel_read(a, Method::GET, "/rest/secure/angelbroking/order/v1/getTradeBook")?,
+        };
+        let data = reply(req).await.map_err(describe)?;
+        let mut rows: Vec<BookRow> = data.as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|r| BookRow {
+            time: text(&r[if zerodha { "fill_timestamp" } else { "filltime" }]),
+            symbol: text(&r["tradingsymbol"]), exchange: text(&r["exchange"]),
+            product: text(&r[if zerodha { "product" } else { "producttype" }]),
+            side: text(&r[if zerodha { "transaction_type" } else { "transactiontype" }]).to_uppercase(),
+            order_type: String::new(),
+            quantity: num(&r[if zerodha { "quantity" } else { "fillsize" }]) as i64,
+            filled: num(&r[if zerodha { "quantity" } else { "fillsize" }]) as i64,
+            price: num(&r[if zerodha { "average_price" } else { "fillprice" }]),
+            avg_price: num(&r[if zerodha { "average_price" } else { "fillprice" }]),
+            status: String::new(),
+            order_id: text(&r[if zerodha { "order_id" } else { "orderid" }]),
+            trade_id: text(&r[if zerodha { "trade_id" } else { "fillid" }]),
+            message: String::new(),
+        }).collect();
+        rows.reverse();
+        Ok(rows)
     }
 
     pub async fn positions(&self, a: &Account) -> Result<Vec<Position>> {
@@ -353,14 +479,14 @@ impl Brokers {
                 // There is no market in test mode, so the price is made up: it swings around the first fill.
                 let ltp = orders.iter().find(|x| x.1.symbol == symbol && x.2.filled > 0).map(|x| simulated_price(&symbol, x.2.avg_price));
                 let pnl = ltp.zip(avg_price).map(|(ltp, avg)| (ltp - avg) * quantity as f64);
-                Position { exchange, symbol, product, quantity, avg_price, ltp, pnl, multiplier: 1.0, lot_size: None }
+                Position { exchange, symbol, product, quantity, avg_price, ltp, pnl, multiplier: 1.0, token: String::new(), lot_size: None }
             }).collect());
         }
         let zerodha = a.broker == "zerodha";
         let req = if zerodha {
-            self.kite(a, Method::GET, "/portfolio/positions")?
+            self.kite_read(a, Method::GET, "/portfolio/positions")?
         } else {
-            self.angel(a, Method::GET, "/rest/secure/angelbroking/order/v1/getPosition")?
+            self.angel_read(a, Method::GET, "/rest/secure/angelbroking/order/v1/getPosition")?
         };
         let data = reply(req).await.map_err(describe)?;
         let list = if zerodha { &data["net"] } else { &data };
@@ -373,6 +499,7 @@ impl Brokers {
             ltp: maybe(&p[if zerodha { "last_price" } else { "ltp" }]),
             pnl: maybe(&p["pnl"]),
             multiplier: maybe(&p["multiplier"]).filter(|m| *m > 0.0).unwrap_or(1.0),
+            token: if zerodha { String::new() } else { text(&p["symboltoken"]) },
             lot_size: None,
         }).collect())
     }

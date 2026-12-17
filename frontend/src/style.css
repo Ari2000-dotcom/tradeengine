@@ -189,3 +189,29 @@ nav button.bad { color: var(--bad); }
   .preview { height: 420px; flex: none; }
   .toolbar .note { white-space: normal; }
 }
+
+/* Broker books toolbar: one compact row, controls the same height as the buttons. */
+.books-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; width: 100%; }
+.books-bar .field { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--soft); }
+.books-bar .MuiOutlinedInput-root { height: 30px; font-size: 13px; min-width: 130px; }
+.books-bar .MuiSelect-select { padding: 4px 28px 4px 10px; }
+.books-bar .MuiToggleButton-root { height: 30px; padding: 0 14px; text-transform: none; font-size: 13px; }
+.books-bar .MuiButton-root { height: 30px; }
+.books-bar .auto { margin: 0; }
+.books-bar .auto .MuiTypography-root { font-size: 12px; color: var(--soft); }
+.books-bar .sep { width: 1px; height: 20px; background: var(--line-strong); }
+.books-bar .pills { display: inline-flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.books-bar .pill { display: inline-flex; align-items: baseline; gap: 6px; padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 999px; font-size: 12px; }
+.books-bar .pill small { color: var(--soft); font-size: 11px; }
+.books-bar .pill b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.books-bar .pill.good b { color: var(--good); }
+.books-bar .pill.bad b, .books-bar .pill.sell b { color: var(--sell-fill, #e5534b); }
+.books-bar .pill.buy b { color: var(--buy-fill, #3b82f6); }
+.books-bar .pill.warn b { color: #d4a72c; }
+.books-bar .pill.muted b { color: var(--soft); }
+.books-bar .info { color: var(--soft); cursor: help; }
+
+.live-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 999px; font-size: 12px; color: var(--soft); white-space: nowrap; }
+.live-pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--soft); }
+.live-pill.on { color: var(--good); }
+.live-pill.on::before { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }

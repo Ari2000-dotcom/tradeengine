@@ -53,7 +53,8 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     }
   };
   const login = (a: Account) => {
-    if (a.broker === "fake") return run(() => api(`/accounts/${a.id}/login`, { code: "" }));
+    // Fake accounts need no code, and Angel One accounts with a saved TOTP secret get their code made by the server.
+    if (a.broker === "fake" || (a.broker === "angel" && a.has_totp_secret)) return run(() => api(`/accounts/${a.id}/login`, { code: "" }));
     if (a.login_url) window.open(a.login_url, "_blank", "noreferrer");
     setCode("");
     setAsking(a);
@@ -90,8 +91,8 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     { key: "broker", title: "Broker", width: 90, value: (a) => a.broker, edit: { options: ["fake", "zerodha", "angel"], save: (a, v) => put(a, { broker: v.toLowerCase() }) } },
     text("client_id", "Client ID", 130),
     { key: "multiplier", title: "Multiplier", width: 96, number: true, value: (a) => a.multiplier, edit: { save: (a, v) => put(a, { multiplier: number(v) }) } },
-    { key: "session", title: "Session", width: 110, value: (a) => (a.logged_in ? "Logged in" : "Logged out"), tone: (a) => (a.logged_in ? "good" : "muted"),
-      render: (a) => a.logged_in ? <span>Logged in</span>
+    { key: "session", title: "Session", width: 150, value: (a) => (a.logged_in ? (a.can_trade ? "Logged in" : "Logged in, no trading") : "Logged out"), tone: (a) => (a.logged_in ? "good" : "muted"),
+      render: (a) => a.logged_in ? <span>{a.can_trade ? "Logged in" : "Logged in, no trading"}</span>
         : <Button variant="text" startIcon={<LoginIcon />} disabled={busy} onClick={() => login(a)} sx={{ py: 0, minHeight: 0 }}>Log in</Button> },
     { key: "show", title: "Show", width: 78, value: (a) => (revealed[a.id] ? "Shown" : "Hidden"),
       render: (a) => (
@@ -102,6 +103,7 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     secret("api_key", "API key", 170),
     secret("api_secret", "API secret (Zerodha)", 170),
     secret("pin", "PIN (Angel One)", 130),
+    secret("totp_secret", "TOTP secret (Angel One)", 190),
     secret("proxy_url", "Proxy URL", 260),
     text("static_ip", "Static IP", 130),
     text("family_group", "Family group", 130),
@@ -116,14 +118,15 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     if (!active || !window.confirm(`Delete ${active.name} (${active.client_id}) and its saved credentials? This cannot be undone.`)) return;
     void run(async () => { await api(`/accounts/${active.id}`, undefined, "DELETE"); setActive(null); });
   };
-  const logInFake = () => run(async () => {
-    for (const a of accounts.filter((x) => x.broker === "fake" && !x.logged_in)) await api(`/accounts/${a.id}/login`, { code: "" });
+  const logInAuto = () => run(async () => {
+    const auto = (x: Account) => x.broker === "fake" || (x.broker === "angel" && x.has_totp_secret);
+    for (const a of accounts.filter((x) => auto(x) && x.enabled && !x.logged_in)) await api(`/accounts/${a.id}/login`, { code: "" });
   });
 
   const toolbar = (
     <>
       <Button variant="contained" startIcon={<PersonAddAltIcon />} disabled={busy} onClick={add}>Add client</Button>
-      <Button variant="outlined" color="inherit" startIcon={<LoginIcon />} disabled={busy} onClick={logInFake}>Log in all fake</Button>
+      <Button variant="outlined" color="inherit" startIcon={<LoginIcon />} disabled={busy} onClick={logInAuto}>Log in all automatic</Button>
       <Button variant="outlined" color="inherit" onClick={() => setOff(off.size ? new Set() : new Set(accounts.map((a) => a.id)))}>
         {off.size ? "Select all" : "Select none"}
       </Button>

@@ -13,6 +13,8 @@ pub struct Revs {
     pub orders: u64,
     pub accounts: u64,
     pub positions: u64,
+    /// Bumped on every order update from a broker, so the Broker books screen reloads at once.
+    pub books: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -20,6 +22,7 @@ pub struct Creds {
     #[serde(default)] pub api_key: String,
     #[serde(default)] pub api_secret: String, // Zerodha
     #[serde(default)] pub pin: String,        // Angel One
+    #[serde(default)] pub totp_secret: String, // Angel One: base32 key behind the authenticator QR code
     #[serde(default)] pub fake_funds: f64,    // fake broker only
 }
 
@@ -40,6 +43,10 @@ pub struct Account {
 }
 
 impl Account {
+    /// Angel One keeps "jwt|feedToken" in the session; every other broker keeps one token.
+    pub fn jwt(&self) -> &str { self.session.split('|').next().unwrap_or("") }
+    pub fn feed_token(&self) -> &str { self.session.split_once('|').map_or("", |(_, f)| f) }
+
     pub fn logged_in(&self) -> bool {
         !self.session.is_empty() && self.session_day == today()
     }
@@ -133,7 +140,7 @@ impl Db {
         }
         // Starting from the clock means a restarted server never repeats a counter a browser already has.
         let start = chrono::Utc::now().timestamp_millis() as u64;
-        let revs = watch::Sender::new(Revs { orders: start, accounts: start, positions: start });
+        let revs = watch::Sender::new(Revs { orders: start, accounts: start, positions: start, books: start });
         Ok(Self { conn: Mutex::new(conn), cipher, revs, editing: Default::default(), touched: Default::default(), first_rev: start })
     }
 
@@ -157,6 +164,7 @@ impl Db {
     }
     fn accounts_changed(&self) { self.revs.send_modify(|r| r.accounts += 1); }
     pub fn positions_changed(&self) { self.revs.send_modify(|r| r.positions += 1); }
+    pub fn books_changed(&self) { self.revs.send_modify(|r| r.books += 1); }
 
     fn seal(&self, plain: &str) -> Result<String> {
         if plain.is_empty() {
@@ -208,7 +216,7 @@ impl Db {
     pub fn add_account(&self, a: &Account) -> Result<i64> {
         let _one = self.editing.lock().unwrap();
         let existing = self.accounts()?;
-        check_ip_rule(&existing, a)?;
+        check_login_rule(&existing, a)?;
         let proxy = self.seal(&a.proxy_url)?;
         let creds = self.seal(&serde_json::to_string(&a.creds)?)?;
         let conn = self.conn.lock().unwrap();
@@ -236,6 +244,10 @@ impl Db {
         }
         if identity_changed || new.creds.api_key != old.creds.api_key {
             new.session.clear();
+            new.session_day.clear();
+        }
+        if new.proxy_url != old.proxy_url || new.static_ip != old.static_ip {
+            new.session.clear(); // it was made from another IP; log in again through the proxy
             new.session_day.clear();
         }
         if new.proxy_url != old.proxy_url || new.static_ip != old.static_ip || new.broker != old.broker || new.family_group != old.family_group {
@@ -375,6 +387,20 @@ pub fn check_ip_conflict(others: &[Account], new: &Account) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Saving a client and logging in: a real client with neither proxy nor static IP is allowed, since it can log in
+/// but cannot trade (the broker calls refuse it). One with only one of the two is a mistake and is refused.
+pub fn check_login_rule(existing: &[Account], new: &Account) -> Result<()> {
+    if new.broker == "fake" || (new.proxy_url.is_empty() && new.static_ip.is_empty()) {
+        return Ok(());
+    }
+    check_ip_rule(existing, new)
+}
+
+/// Whether this client may trade and read positions: it needs its own proxy and a valid static IP.
+pub fn can_trade(a: &Account) -> bool {
+    a.broker == "fake" || (!a.proxy_url.is_empty() && a.static_ip.parse::<std::net::IpAddr>().is_ok())
 }
 
 /// One static IP belongs to one client, unless the clients are one declared family group.

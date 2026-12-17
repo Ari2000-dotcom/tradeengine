@@ -2,9 +2,11 @@ mod basket;
 mod broker;
 mod db;
 mod engine;
+mod feed;
 mod instruments;
 mod limits;
 mod stream;
+mod totp;
 
 use anyhow::{bail, Context, Result};
 use axum::{extract::{Path, Query, Request, State}, http::{header, StatusCode}, middleware::{self, Next},
@@ -92,9 +94,9 @@ type Reply = Result<Json<Value>, Fail>;
 fn public(a: &Account) -> Value {
     let login_url = (a.broker == "zerodha").then(|| format!("https://kite.zerodha.com/connect/login?v=3&api_key={}", a.creds.api_key));
     json!({"id": a.id, "name": a.name, "broker": a.broker, "client_id": a.client_id, "multiplier": a.multiplier,
-        "enabled": a.enabled, "static_ip": a.static_ip, "family_group": a.family_group, "logged_in": a.logged_in(), "login_url": login_url,
+        "can_trade": db::can_trade(a), "enabled": a.enabled, "static_ip": a.static_ip, "family_group": a.family_group, "logged_in": a.logged_in(), "login_url": login_url,
         "fake_funds": a.creds.fake_funds, "has_api_key": !a.creds.api_key.is_empty(), "has_api_secret": !a.creds.api_secret.is_empty(),
-        "has_pin": !a.creds.pin.is_empty(), "has_proxy_url": !a.proxy_url.is_empty()})
+        "has_pin": !a.creds.pin.is_empty(), "has_totp_secret": !a.creds.totp_secret.is_empty(), "has_proxy_url": !a.proxy_url.is_empty()})
 }
 
 async fn list_accounts(State(e): App) -> Reply {
@@ -105,7 +107,7 @@ async fn secrets(State(e): App, Path(id): Path<i64>) -> Result<impl IntoResponse
     let a = e.db.account(id)?;
     tracing::info!("credentials of account {id} shown");
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({"proxy_url": a.proxy_url, "api_key": a.creds.api_key,
-        "api_secret": a.creds.api_secret, "pin": a.creds.pin}))))
+        "api_secret": a.creds.api_secret, "pin": a.creds.pin, "totp_secret": a.creds.totp_secret}))))
 }
 
 #[derive(Deserialize)]
@@ -134,12 +136,17 @@ async fn snapshot(State((e, i)): Both, Query(seen): Query<Seen>) -> Reply {
     if seen.positions != Some(now.positions) {
         let mut holdings = e.holdings.lock().unwrap().clone();
         if let Some(master) = i.current() {
+            let prices = e.ltp.lock().unwrap();
             for p in holdings.values_mut().flat_map(|h| &mut h.positions) {
                 p.lot_size = master.lot_size(&p.exchange, &p.symbol);
+                // A live price from the market feed replaces the one read with the position.
+                if let Some(price) = feed::exchange_type(&p.exchange).and_then(|t| prices.get(&format!("{t}|{}", p.token))) { p.ltp = Some(*price); }
             }
         }
         out["positions"] = json!(holdings);
     }
+    out["streams"] = json!({"orders": e.order_streams.lock().unwrap().iter().collect::<Vec<_>>(),
+        "prices": e.prices_live.load(std::sync::atomic::Ordering::Relaxed)});
     Ok(Json(out))
 }
 
@@ -177,7 +184,7 @@ async fn add_account(State(e): App, Json(n): Json<NewAccount>) -> Reply {
 struct Change {
     name: Option<String>, broker: Option<String>, client_id: Option<String>, multiplier: Option<f64>, enabled: Option<bool>,
     static_ip: Option<String>, family_group: Option<String>, proxy_url: Option<String>,
-    api_key: Option<String>, api_secret: Option<String>, pin: Option<String>, fake_funds: Option<f64>,
+    api_key: Option<String>, api_secret: Option<String>, pin: Option<String>, totp_secret: Option<String>, fake_funds: Option<f64>,
 }
 
 async fn change_account(State(e): App, Path(id): Path<i64>, Json(c): Json<Change>) -> Reply {
@@ -197,11 +204,41 @@ async fn change_account(State(e): App, Path(id): Path<i64>, Json(c): Json<Change
         if let Some(v) = c.api_key.map(trimmed) { a.creds.api_key = v; }
         if let Some(v) = c.api_secret.map(trimmed) { a.creds.api_secret = v; }
         if let Some(v) = c.pin.map(trimmed) { a.creds.pin = v; }
+        if let Some(v) = c.totp_secret.map(trimmed) {
+            if !v.is_empty() { totp::now(&v)?; } // refuse a secret that cannot make a code
+            a.creds.totp_secret = v;
+        }
         if let Some(v) = c.fake_funds { if !(v.is_finite() && v >= 0.0) { bail!("funds cannot be negative"); } a.creds.fake_funds = v; }
         Ok(())
     })?;
     Ok(Json(json!({})))
 }
+/// The broker's own order book and trade book for one client. Needs no proxy: only placing, changing and cancelling do.
+async fn books(State(e): App, Path(id): Path<i64>) -> Reply {
+    let a = e.db.account(id)?;
+    if !a.logged_in() { return Err(anyhow::anyhow!("not logged in today").into()); }
+    let orders = e.brokers.broker_orders(&a).await;
+    let trades = e.brokers.broker_trades(&a).await;
+    Ok(Json(json!({
+        "orders": orders.as_ref().ok(), "orders_error": orders.as_ref().err().map(|e| e.to_string()),
+        "trades": trades.as_ref().ok(), "trades_error": trades.as_ref().err().map(|e| e.to_string()),
+    })))
+}
+
+#[derive(Deserialize)]
+struct BooksSeen { since: Option<u64> }
+
+/// Answers when any broker order update has arrived since `since` (or after a wait), so the screen reloads on events.
+async fn books_wait(State(e): App, Path(id): Path<i64>, Query(s): Query<BooksSeen>) -> Reply {
+    let mut revs = e.db.revisions();
+    let live = e.order_streams.lock().unwrap().contains(&id);
+    // With the live stream connected, wait long; without it, come back sooner so the screen can poll.
+    let wait = std::time::Duration::from_secs(if live { 25 } else { 10 });
+    let _ = tokio::time::timeout(wait, revs.wait_for(|r| s.since.is_some() && s.since != Some(r.books))).await;
+    let rev = revs.borrow().books;
+    Ok(Json(json!({"rev": rev, "live": e.order_streams.lock().unwrap().contains(&id)})))
+}
+
 async fn remove_account(State(e): App, Path(id): Path<i64>) -> Reply {
     e.db.delete_account(id)?;
     Ok(Json(json!({})))
@@ -213,8 +250,13 @@ async fn login(State(e): App, Path(id): Path<i64>, Json(l): Json<Login>) -> Repl
     let account = e.db.account(id)?;
     // Accounts are saved field by field, so the full static IP rule is checked here before first use.
     let others: Vec<Account> = e.db.accounts()?.into_iter().filter(|a| a.id != id).collect();
-    db::check_ip_rule(&others, &account)?;
-    let token = e.brokers.login(&account, l.code.trim()).await?;
+    db::check_login_rule(&others, &account)?;
+    // Angel One with a saved TOTP secret: make the current code here, so no one has to type it.
+    let code = match l.code.trim() {
+        "" if account.broker == "angel" && !account.creds.totp_secret.is_empty() => totp::now(&account.creds.totp_secret)?,
+        typed => typed.to_string(),
+    };
+    let token = e.brokers.login(&account, &code).await?;
     if token.is_empty() { return Err(anyhow::anyhow!("broker returned no session").into()); }
     e.db.set_session(id, &token)?;
     Ok(Json(json!({})))
@@ -316,11 +358,14 @@ async fn main() -> Result<()> {
     // Fills and stop-losses are handled whether or not a browser is open.
     tokio::spawn(engine.clone().watch());
     tokio::spawn(stream::supervise(engine.clone()));
+    tokio::spawn(feed::supervise(engine.clone()));
     let digest: Arc<[u8]> = Sha256::digest(token.as_bytes()).to_vec().into();
     let api = Router::new()
         .route("/accounts", get(list_accounts).post(add_account))
         .route("/accounts/{id}", patch(change_account).delete(remove_account))
         .route("/accounts/{id}/secrets", get(secrets))
+        .route("/accounts/{id}/books", get(books))
+        .route("/accounts/{id}/books-wait", get(books_wait))
         .route("/positions/refresh", post(refresh_positions))
         .route("/accounts/{id}/login", post(login))
         .route("/send", post(send))

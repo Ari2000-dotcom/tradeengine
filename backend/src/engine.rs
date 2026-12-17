@@ -64,6 +64,11 @@ pub struct Engine {
     /// Signalled when a fill arrives, so its stop-loss is placed at once.
     pub changed: tokio::sync::Notify,
     polling: Mutex<HashSet<i64>>,
+    /// Latest live price per "exchange type|token", from the market data feed.
+    pub ltp: Mutex<HashMap<String, f64>>,
+    /// Accounts whose live order stream is connected, and whether the live price feed is.
+    pub order_streams: Mutex<HashSet<i64>>,
+    pub prices_live: std::sync::atomic::AtomicBool,
 }
 
 fn on_tick(price: f64, tick: i64) -> bool {
@@ -138,7 +143,8 @@ pub(crate) fn row(t: &Ticket, i: &Instrument, a: &Account, batch: &str, line: &P
 impl Engine {
     pub fn new(db: Db, brokers: Brokers) -> Arc<Self> {
         Arc::new(Self { holdings: Default::default(), reading: Default::default(), db, brokers, angel_commodity: false, plans: Default::default(), baskets: Default::default(), protecting: Default::default(),
-            changed: Default::default(), polling: Default::default() })
+            changed: Default::default(), polling: Default::default(),
+            ltp: Default::default(), order_streams: Default::default(), prices_live: Default::default() })
     }
 
     /// Sends already-recorded orders in parallel. Spawned, so they finish even if the browser disconnects.
@@ -464,6 +470,14 @@ mod tests {
         assert!(check_ip_rule(&existing, &account(2, "angel", "10.0.0.1", "")).is_err());
         assert!(check_ip_rule(&existing, &account(2, "angel", "10.0.0.2", "")).is_ok());
         assert!(check_ip_rule(&existing, &account(2, "angel", "", "")).is_err());
+        // Logging in needs neither proxy nor IP, but trading does; one without the other is a mistake.
+        let bare = account(2, "angel", "", "");
+        assert!(crate::db::check_login_rule(&existing, &bare).is_ok());
+        assert!(!crate::db::can_trade(&bare));
+        let mut half = account(2, "angel", "10.0.0.2", "");
+        half.proxy_url.clear();
+        assert!(crate::db::check_login_rule(&existing, &half).is_err());
+        assert!(crate::db::can_trade(&account(2, "angel", "10.0.0.2", "")));
         let family = vec![account(1, "zerodha", "10.0.0.1", "shah")];
         assert!(check_ip_rule(&family, &account(2, "zerodha", "10.0.0.1", "shah")).is_ok());
     }

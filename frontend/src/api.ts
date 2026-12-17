@@ -2,10 +2,10 @@ import { useEffect, useState } from "react";
 
 export type Account = {
   id: number; name: string; broker: string; client_id: string; multiplier: number; enabled: boolean;
-  static_ip: string; family_group: string; logged_in: boolean; login_url: string | null; fake_funds: number;
-  has_api_key: boolean; has_api_secret: boolean; has_pin: boolean; has_proxy_url: boolean;
+  static_ip: string; family_group: string; logged_in: boolean; login_url: string | null; can_trade: boolean; fake_funds: number;
+  has_api_key: boolean; has_api_secret: boolean; has_pin: boolean; has_totp_secret: boolean; has_proxy_url: boolean;
 };
-export type Secrets = { proxy_url: string; api_key: string; api_secret: string; pin: string };
+export type Secrets = { proxy_url: string; api_key: string; api_secret: string; pin: string; totp_secret: string };
 export type Instrument = {
   id: string; display: string; exchange: string; kind: string; tradable: boolean; tick_size: number;
   max_lots_per_order: number | null;
@@ -16,15 +16,21 @@ export type Order = {
   trigger_price: number; status: string; filled: number; avg_price: number; message: string; latency_ms: number;
   created: string; instrument_id: string; display: string; qty_per_lot: number; role: string; parent_tag: string; sl_rule: string;
 };
+export type BookRow = {
+  time: string; symbol: string; exchange: string; product: string; side: string; order_type: string; quantity: number;
+  filled: number; price: number; avg_price: number; status: string; order_id: string; trade_id: string; message: string;
+};
+export type Books = { orders: BookRow[] | null; orders_error: string | null; trades: BookRow[] | null; trades_error: string | null };
 export type Alert = { batch: string; account: string; display: string; message: string };
 export type Position = {
   exchange: string; symbol: string; product: string; quantity: number;
-  avg_price: number | null; ltp: number | null; pnl: number | null; multiplier: number; lot_size: number | null;
+  avg_price: number | null; ltp: number | null; pnl: number | null; multiplier: number; lot_size: number | null; token?: string;
 };
 export type Holdings = { positions: Position[]; error: string; changed: string };
 
+export type Streams = { orders: number[]; prices: boolean };
 export type Snapshot = {
-  live: boolean; accounts: Account[]; orders: Order[]; alerts: Alert[]; positions: Record<string, Holdings>;
+  live: boolean; streams: Streams; accounts: Account[]; orders: Order[]; alerts: Alert[]; positions: Record<string, Holdings>;
 };
 type Rev = { orders: number; accounts: number; positions: number };
 
@@ -44,7 +50,7 @@ export async function api<T = unknown>(path: string, body?: unknown, method = bo
   return data as T;
 }
 
-const empty: Snapshot = { live: false, accounts: [], orders: [], alerts: [], positions: {} };
+const empty: Snapshot = { live: false, streams: { orders: [], prices: false }, accounts: [], orders: [], alerts: [], positions: {} };
 
 /** Puts changed and new orders into the list, newest first. */
 function merge(old: Order[], changed: Order[]) {
