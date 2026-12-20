@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Button, MenuItem, Select, ToggleButton, ToggleButtonGroup, Tooltip } from "@mui/material";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
@@ -6,7 +6,7 @@ import { api, type Account, type BookRow, type Books as BooksReply, type Streams
 import Sheet, { type Column } from "./Sheet";
 
 const money = (n: number) => n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-type Row = BookRow & { underlying: string; expiry: string; expiryText: string; strike: number | null; kind: string };
+type Row = BookRow & { uid: string; underlying: string; expiry: string; expiryText: string; strike: number | null; kind: string };
 const num = (key: "quantity" | "filled" | "price" | "avg_price", title: string, width: number, decimals: boolean): Column<Row> => ({
   key, title, width, number: true, value: (r) => r[key], text: (r) => (decimals ? money(r[key]) : String(r[key])),
 });
@@ -47,8 +47,14 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const WEEKLY_MONTH = "123456789OND";
 
 /** Splits SENSEX26D1783800CE into underlying, expiry, strike and CE/PE. Weekly and monthly symbols of both brokers. */
-function split(symbol: string): Pick<Row, "underlying" | "expiry" | "expiryText" | "strike" | "kind"> {
+function split(symbol: string, dated: boolean): Pick<Row, "underlying" | "expiry" | "expiryText" | "strike" | "kind"> {
   const none = { underlying: symbol, expiry: "", expiryText: "", strike: null, kind: "" };
+  const day = dated ? /^([A-Z&-]+?)(\d{2})([A-Z]{3})(\d{2})(?:(\d+(?:\.\d+)?)(CE|PE)|FUT)$/.exec(symbol) : null;
+  if (day) {
+    const [, underlying, dd, mon, yy, strike, kind] = day;
+    const month = MONTHS.findIndex((x) => x.toUpperCase() === mon);
+    if (month >= 0) return { underlying, expiry: `20${yy}-${String(month + 1).padStart(2, "0")}-${dd}`, expiryText: `${dd} ${MONTHS[month]} 20${yy}`, strike: strike ? Number(strike) : null, kind: kind ?? "FUT" };
+  }
   const weekly = /^([A-Z&-]+?)(\d{2})([1-9OND])(\d{2})(\d+(?:\.\d+)?)(CE|PE)$/.exec(symbol);
   if (weekly) {
     const [, underlying, yy, m, dd, strike, kind] = weekly;
@@ -71,7 +77,29 @@ function split(symbol: string): Pick<Row, "underlying" | "expiry" | "expiryText"
   return none;
 }
 
-const rowId = (r: Row) => `${r.order_id}|${r.trade_id}|${r.time}|${r.symbol}`;
+const rowId = (r: Row) => r.uid;
+const DONE = ["COMPLETE", "REJECTED", "CANCELLED"];
+type Pushed = Omit<BookRow, "trade_id">;
+
+/** The order book kept current from the broker's pushed messages alone. A finished order is never reopened. */
+function apply(books: BooksReply | null, changes: Pushed[]): BooksReply | null {
+  if (!books?.orders || !changes.length) return books;
+  const by = new Map(changes.map((c) => [c.order_id, c]));
+  let changed = false;
+  const orders = books.orders.map((o) => {
+    const c = by.get(o.order_id);
+    by.delete(o.order_id);
+    if (!c || DONE.includes(o.status)) return o;
+    const next = { ...o, status: c.status, quantity: c.quantity || o.quantity, price: c.price || o.price,
+      ...(c.filled > o.filled && { filled: c.filled, avg_price: c.avg_price }), message: c.message || o.message };
+    if (next.status === o.status && next.quantity === o.quantity && next.price === o.price && next.filled === o.filled) return o;
+    changed = true;
+    return next;
+  });
+  // Orders placed since the book was read.
+  const added = [...by.values()].filter((c) => c.symbol).map((c) => ({ ...c, trade_id: "" }));
+  return changed || added.length ? { ...books, orders: [...added, ...orders] } : books;
+}
 
 type Props = { visible: boolean; accounts: Account[]; streams: Streams; onError: (m: string) => void };
 
@@ -85,10 +113,13 @@ export default function Books({ visible, accounts, streams, onError }: Props) {
 
   useEffect(() => { if (id === "" || !ready.some((a) => a.id === id)) setId(ready[0]?.id ?? ""); }, [ready, id]);
 
+  const connected = id !== "" && streams.orders.includes(id); // a reconnection reads the book once
+  const shown = useRef(id);
+  shown.current = id;
   const load = useCallback(async () => {
     if (id === "") return setData(null);
     setLoading(true);
-    try { setData(await api<BooksReply>(`/accounts/${id}/books`)); }
+    try { const reply = await api<BooksReply>(`/accounts/${id}/books`); if (shown.current === id) setData(reply); } // not a client switched away from
     catch (e) { onError((e as Error).message); }
     finally { setLoading(false); }
   }, [id, onError]);
@@ -103,8 +134,10 @@ export default function Books({ visible, accounts, streams, onError }: Props) {
       let since: number | undefined;
       while (!stop.signal.aborted) {
         try {
-          const r = await api<{ rev: number; live: boolean }>(`/accounts/${id}/books-wait${since === undefined ? "" : `?since=${since}`}`, undefined, "GET", stop.signal);
-          if (since !== undefined && (r.rev !== since || !r.live)) await load();
+          const r = await api<{ rev: number; live: boolean; changes: Pushed[] }>(`/accounts/${id}/books-wait${since === undefined ? "" : `?since=${since}`}`, undefined, "GET", stop.signal);
+          setData((old) => apply(old, r.changes)); // the row changes from the pushed message, before any re-read
+          // With the stream connected the rows change from the messages; the book is read again only without it.
+          if (since !== undefined && !r.live) await load();
           since = r.rev;
         } catch (e) {
           if (stop.signal.aborted) return;
@@ -113,9 +146,18 @@ export default function Books({ visible, accounts, streams, onError }: Props) {
       }
     })();
     return () => stop.abort();
-  }, [visible, id, load]);
+  }, [visible, id, load, which, connected]);
 
-  const all = useMemo<Row[]>(() => ((which === "orders" ? data?.orders : data?.trades) ?? []).map((r) => ({ ...r, ...split(r.symbol) })), [data, which]);
+  const all = useMemo<Row[]>(() => {
+    // Brokers leave the order id blank on pending orders, so identical-looking rows get a counter to keep every row id unique.
+    const seen = new Map<string, number>();
+    return ((which === "orders" ? data?.orders : data?.trades) ?? []).map((r) => {
+      const base = `${r.order_id}|${r.trade_id}|${r.time}|${r.symbol}|${r.side}|${r.quantity}|${r.status}`;
+      const n = seen.get(base) ?? 0;
+      seen.set(base, n + 1);
+      return { ...r, ...split(r.symbol, ready.find((a) => a.id === id)?.broker === "angel" && r.exchange !== "BFO"), uid: `${base}|${n}` };
+    });
+  }, [data, which, id, ready]);
   const [expiry, setExpiry] = useState("");
   const expiries = useMemo(() => [...new Map(all.filter((r) => r.expiry).map((r) => [r.expiry, r.expiryText])).entries()].sort(), [all]);
   const rows = expiry ? all.filter((r) => r.expiry === expiry) : all;
@@ -136,6 +178,7 @@ export default function Books({ visible, accounts, streams, onError }: Props) {
         <div className="books-bar">
           <label className="field">Client
             <Select size="small" value={id} displayEmpty onChange={(e) => setId(Number(e.target.value))} disabled={!ready.length} MenuProps={{ disableScrollLock: true }}>
+              {!ready.length && <MenuItem value="">No logged-in clients</MenuItem>}
               {ready.map((a) => <MenuItem key={a.id} value={a.id}>{a.name}</MenuItem>)}
             </Select>
           </label>
@@ -153,7 +196,7 @@ export default function Books({ visible, accounts, streams, onError }: Props) {
           <span className="sep" />
           <Button variant="outlined" color="inherit" startIcon={<RefreshIcon />} disabled={loading || id === ""} onClick={load}>Refresh</Button>
           <span className={"live-pill " + (id !== "" && streams.orders.includes(id) ? "on" : "")} title="The broker pushes each order update as it happens">
-            {id !== "" && streams.orders.includes(id) ? "Live" : "Not live: refreshing every 10 s"}
+            {id === "" ? "No broker session" : streams.orders.includes(id) ? "Live" : "Not live: refreshing every 10 s"}
           </span>
           <span className="sep" />
           <span className="pills">{pills}</span>

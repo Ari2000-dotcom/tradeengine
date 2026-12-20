@@ -1,11 +1,11 @@
 //! Live prices from Angel One's market data feed (SmartAPI WebSocket Streaming 2.0).
 //! One connection serves every client: prices are the same for all, so it uses the first logged-in
-//! Angel One client that has a feed token, and subscribes to the contracts of all open positions.
+//! Angel One client that has a feed token, and subscribes to the contracts of all open positions (price) and of recent basket legs (best five levels).
 use crate::{db::Account, engine::Engine};
 use anyhow::{anyhow, bail, Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use std::{collections::HashSet, sync::{atomic::Ordering, Arc}, time::Duration};
+use std::{collections::HashSet, sync::{atomic::Ordering, Arc}, time::{Duration, Instant}};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 const URL: &str = "wss://smartapisocket.angelone.in/smart-stream";
@@ -23,6 +23,40 @@ pub fn parse_tick(b: &[u8]) -> Option<(String, f64)> {
     let token: String = b[2..27].iter().take_while(|c| **c != 0).map(|c| *c as char).collect();
     let paise = i32::from_le_bytes(b[43..47].try_into().ok()?);
     Some((format!("{}|{}", b[1], token), paise as f64 / 100.0))
+}
+
+/// How long a basket contract keeps its depth subscription after it was last asked for.
+const DEPTH_KEPT: Duration = Duration::from_secs(1800);
+
+/// The best five buy and sell levels, best first, as (price, quantity).
+#[derive(Clone, Debug)]
+pub struct Depth { pub bids: Vec<(f64, i64)>, pub asks: Vec<(f64, i64)>, pub at: Instant }
+
+/// A snap-quote packet (mode 3): the last price, then ten 20-byte depth levels from byte 147
+/// (side flag, quantity, price in paise, order count).
+pub fn parse_depth(b: &[u8]) -> Option<(String, f64, Depth)> {
+    if b.len() < 347 || b[0] != 3 { return None; }
+    let token: String = b[2..27].iter().take_while(|c| **c != 0).map(|c| *c as char).collect();
+    let int = |at: usize| i64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let mut sides: [Vec<(f64, i64)>; 2] = Default::default();
+    for n in 0..10 {
+        let at = 147 + n * 20;
+        let (quantity, paise) = (int(at + 2), int(at + 10));
+        if quantity > 0 && paise > 0 { sides[usize::from(b[at] != 0)].push((paise as f64 / 100.0, quantity)); }
+    }
+    let [mut bids, mut asks] = sides;
+    if bids.is_empty() || asks.is_empty() { return None; }
+    // Which flag means "buy" is not trusted: the best bid is always below the best ask.
+    if bids[0].0 > asks[0].0 { std::mem::swap(&mut bids, &mut asks); }
+    bids.sort_by(|a, b| b.0.total_cmp(&a.0));
+    asks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some((format!("{}|{}", b[1], token), int(43) as f64 / 100.0, Depth { bids, asks, at: Instant::now() }))
+}
+
+fn wanted_depth(engine: &Engine) -> HashSet<(u8, String)> {
+    let mut asked = engine.watching.lock().unwrap();
+    asked.retain(|_, at| at.elapsed() < DEPTH_KEPT);
+    asked.keys().take(LIMIT / 4).cloned().collect()
 }
 
 fn wanted(engine: &Engine) -> HashSet<(u8, String)> {
@@ -48,15 +82,23 @@ async fn run(engine: &Engine, a: &Account, bearer: bool) -> Result<()> {
     engine.db.positions_changed();
 
     let mut subscribed: HashSet<(u8, String)> = HashSet::new();
-    let (mut ping, mut look, mut flush) = (tokio::time::interval(Duration::from_secs(25)), tokio::time::interval(Duration::from_secs(1)),
-        tokio::time::interval(Duration::from_millis(250)));
+    let (mut ping, mut look, mut flush) = (tokio::time::interval(Duration::from_secs(25)), tokio::time::interval(Duration::from_millis(100)),
+        tokio::time::interval(Duration::from_millis(500)));
+    let mut deep: HashSet<(u8, String)> = HashSet::new();
     let (mut dirty, mut heard, mut ticked) = (false, tokio::time::Instant::now(), false);
     loop {
         tokio::select! {
             message = socket.next() => {
                 heard = tokio::time::Instant::now();
                 match message.ok_or_else(|| anyhow!("price feed closed"))?? {
-                    Message::Binary(b) => if let Some((key, price)) = parse_tick(&b) {
+                    Message::Binary(b) => if let Some((key, price, depth)) = parse_depth(&b) {
+                        engine.depth.lock().unwrap().insert(key.clone(), depth);
+                        engine.ticked.lock().unwrap().insert(key.clone());
+                        engine.ticked.lock().unwrap().insert(key.clone());
+                        engine.ltp.lock().unwrap().insert(key, price);
+                        engine.priced.notify_one();
+                        dirty = true;
+                    } else if let Some((key, price)) = parse_tick(&b) {
                         if !ticked { ticked = true; tracing::info!("price feed: first price received ({key} = {price}), {} contracts subscribed", subscribed.len()); }
                         engine.ltp.lock().unwrap().insert(key, price);
                         dirty = true;
@@ -66,6 +108,16 @@ async fn run(engine: &Engine, a: &Account, bearer: bool) -> Result<()> {
                 }
             }
             _ = look.tick() => {
+                let asked = wanted_depth(engine);
+                let fresh: Vec<&(u8, String)> = asked.iter().filter(|k| !deep.contains(*k)).collect();
+                if !fresh.is_empty() {
+                    let mut by_exchange: std::collections::BTreeMap<u8, Vec<&str>> = Default::default();
+                    for (t, token) in &fresh { by_exchange.entry(*t).or_default().push(token); }
+                    let list: Vec<_> = by_exchange.iter().map(|(t, tokens)| json!({"exchangeType": t, "tokens": tokens})).collect();
+                    let request = json!({"correlationID": "depth0001", "action": 1, "params": {"mode": 3, "tokenList": list}});
+                    socket.send(Message::text(request.to_string())).await?;
+                    deep.extend(fresh.into_iter().cloned());
+                }
                 let now = wanted(engine);
                 let fresh: Vec<&(u8, String)> = now.iter().filter(|k| !subscribed.contains(*k)).collect();
                 if !fresh.is_empty() {
@@ -78,7 +130,7 @@ async fn run(engine: &Engine, a: &Account, bearer: bool) -> Result<()> {
                 }
             }
             _ = flush.tick() => {
-                if dirty { dirty = false; engine.db.positions_changed(); } // prices reach the screen four times a second at most
+                if dirty { dirty = false; engine.db.positions_changed(); } // prices reach the screen twice a second at most; orders and stop-losses do not wait for this
             }
             _ = ping.tick() => {
                 if heard.elapsed() > Duration::from_secs(90) { bail!("price feed went silent"); }
@@ -99,6 +151,8 @@ pub async fn supervise(engine: Arc<Engine>) {
             Some(a) => {
                 let result = run(&engine, &a, bearer).await;
                 engine.prices_live.store(false, Ordering::Relaxed);
+                engine.depth.lock().unwrap().clear(); // prices from before the break must not be acted on
+                engine.ltp.lock().unwrap().clear(); // nor shown as current
                 engine.db.positions_changed();
                 if let Err(e) = result {
                     tracing::warn!("live prices stopped, using polled prices: {e}");
@@ -125,6 +179,26 @@ mod tests {
         assert_eq!(parse_tick(&b[..40]), None);
         b[0] = 2;
         assert_eq!(parse_tick(&b), None, "only LTP mode is subscribed");
+    }
+
+    #[test]
+    fn reads_depth_whichever_way_the_flags_are() {
+        for buy_flag in [0u8, 1] {
+            let mut b = vec![0u8; 379];
+            b[0] = 3; b[1] = 2;
+            b[2..7].copy_from_slice(b"52816");
+            b[43..51].copy_from_slice(&1000_i64.to_le_bytes());
+            for (n, (flag, quantity, paise)) in [(buy_flag, 65i64, 995i64), (buy_flag, 130, 990), (1 - buy_flag, 200, 1005)].into_iter().enumerate() {
+                let at = 147 + n * 20;
+                b[at] = flag;
+                b[at + 2..at + 10].copy_from_slice(&quantity.to_le_bytes());
+                b[at + 10..at + 18].copy_from_slice(&paise.to_le_bytes());
+            }
+            let (key, ltp, depth) = parse_depth(&b).unwrap();
+            assert_eq!((key.as_str(), ltp), ("2|52816", 10.0));
+            assert_eq!(depth.bids, vec![(9.95, 65), (9.9, 130)]);
+            assert_eq!(depth.asks, vec![(10.05, 200)]);
+        }
     }
 
     #[test]

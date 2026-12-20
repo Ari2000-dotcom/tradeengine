@@ -94,6 +94,8 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     { key: "session", title: "Session", width: 150, value: (a) => (a.logged_in ? (a.can_trade ? "Logged in" : "Logged in, no trading") : "Logged out"), tone: (a) => (a.logged_in ? "good" : "muted"),
       render: (a) => a.logged_in ? <span>{a.can_trade ? "Logged in" : "Logged in, no trading"}</span>
         : <Button variant="text" startIcon={<LoginIcon />} disabled={busy} onClick={() => login(a)} sx={{ py: 0, minHeight: 0 }}>Log in</Button> },
+    { key: "margin", title: "Margin free", width: 120, number: true, value: (a) => a.margin_free,
+      text: (a) => (a.margin_free == null ? "" : a.margin_free.toLocaleString("en-IN", { maximumFractionDigits: 0 })) },
     { key: "show", title: "Show", width: 78, value: (a) => (revealed[a.id] ? "Shown" : "Hidden"),
       render: (a) => (
         <IconButton size="small" sx={{ p: 0 }} aria-label={`${revealed[a.id] ? "Hide" : "Show"} credentials of ${a.name}`} onClick={() => reveal(a)}>
@@ -104,7 +106,7 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
     secret("api_secret", "API secret (Zerodha)", 170),
     secret("pin", "PIN (Angel One)", 130),
     secret("totp_secret", "TOTP secret (Angel One)", 190),
-    secret("proxy_url", "Proxy URL", 260),
+    secret("proxy_url", "Proxy URL (not needed for this server's IP)", 300),
     text("static_ip", "Static IP", 130),
     text("family_group", "Family group", 130),
     { key: "fake_funds", title: "Fake funds", width: 110, number: true, value: (a) => a.fake_funds, edit: { save: (a, v) => put(a, { fake_funds: number(v) }) } },
@@ -133,12 +135,11 @@ export default function Clients({ accounts, off, setOff, busy, run, onError }: P
       <Tooltip title="Delete the client of the selected cell"><span>
         <Button variant="outlined" color="error" startIcon={<DeleteOutlineIcon />} disabled={busy || !active} onClick={remove}>Delete</Button>
       </span></Tooltip>
-      <span className={"autosave" + (state.error ? " tone-bad" : "")} role="status">
+      <span className={"autosave" + (state.error ? " tone-bad" : "")} role="status" title="Double-click or just type to edit. Saved as you leave the cell.">
         {state.pending ? <><CloudSyncOutlinedIcon fontSize="small" />Saving…</>
           : state.error ? <><ErrorOutlineIcon fontSize="small" />Not saved</>
-          : <><CloudDoneOutlinedIcon fontSize="small" />Saved to database</>}
+          : <><CloudDoneOutlinedIcon fontSize="small" />Saved</>}
       </span>
-      <span className="note">Double-click or just type to edit. Saved as you leave the cell.</span>
     </>
   );
 

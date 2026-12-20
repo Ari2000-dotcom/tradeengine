@@ -1,0 +1,20 @@
+[package]
+name = "trade-executor"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+strip = true
+
+# Its own project, not part of the engine's.
+[workspace]

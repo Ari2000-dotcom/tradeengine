@@ -57,15 +57,28 @@ fn num(v: &Value) -> f64 {
 pub fn parse(broker: &str, message: &str) -> Option<BrokerOrder> {
     let v: Value = serde_json::from_str(message).ok()?;
     let zerodha = broker == "zerodha";
+    if zerodha && v["type"] == "error" { tracing::warn!("Zerodha live updates: {}", text(&v["data"])); }
     if zerodha && v["type"] != "order" { return None; }
     let o = if zerodha { &v["data"] } else { &v["orderData"] };
     let order = BrokerOrder {
         order_id: text(&o[if zerodha { "order_id" } else { "orderid" }]),
         tag: text(&o[if zerodha { "tag" } else { "ordertag" }]),
-        status: text(&o["status"]).to_uppercase(),
+        // Angel One also gives the state as `orderstatus`, and as a code beside the order.
+        status: crate::broker::plain_status(&[text(&o["status"]), text(&o["orderstatus"]), match v["order-status"].as_str() {
+            Some("AB02" | "AB07") => "cancelled".into(), Some("AB03") => "rejected".into(), Some("AB05") => "complete".into(), _ => String::new() }]
+            .into_iter().find(|s| !s.is_empty()).unwrap_or_default()),
         filled: num(&o[if zerodha { "filled_quantity" } else { "filledshares" }]) as i64,
         avg_price: num(&o[if zerodha { "average_price" } else { "averageprice" }]),
         message: text(&o[if zerodha { "status_message" } else { "text" }]),
+        exchange: text(&o["exchange"]),
+        symbol: text(&o["tradingsymbol"]),
+        product: crate::broker::kite_product(&text(&o[if zerodha { "product" } else { "producttype" }])),
+        side: text(&o[if zerodha { "transaction_type" } else { "transactiontype" }]).to_uppercase(),
+        order_type: text(&o[if zerodha { "order_type" } else { "ordertype" }]),
+        quantity: num(&o["quantity"]) as i64,
+        price: num(&o["price"]),
+        trigger: num(&o[if zerodha { "trigger_price" } else { "triggerprice" }]),
+        time: text(&o[if zerodha { "exchange_update_timestamp" } else { "updatetime" }]),
     };
     (!order.order_id.is_empty() && !order.status.is_empty()).then_some(order)
 }
@@ -96,6 +109,12 @@ async fn run(engine: &Arc<Engine>, a: &Account) -> Result<()> {
     engine.order_streams.lock().unwrap().insert(a.id);
     engine.db.positions_changed();
     engine.db.books_changed();
+    // The one read: whatever happened while there was no connection.
+    let (catching, account) = (engine.clone(), a.clone());
+    tokio::spawn(async move {
+        if let Err(e) = catching.catch_up(&account).await { tracing::warn!("{}: could not catch up after connecting: {e}", account.name); }
+    });
+    engine.funds_soon(a.clone());
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     let mut heard = tokio::time::Instant::now();
     loop {
@@ -105,10 +124,16 @@ async fn run(engine: &Arc<Engine>, a: &Account) -> Result<()> {
                 heard = tokio::time::Instant::now();
                 if let Message::Text(t) = message {
                     if let Some(update) = parse(&a.broker, &t) {
-                        engine.apply_update(a.id, &update)?;
+                        tracing::info!("{}: order update {} {} filled {} {}", a.name, update.order_id, update.status, update.filled, update.symbol);
+                        engine.note_pushed(a.id, &update); // the books on screen change from this alone
+                        // Recorded at once; if it is the user's own trade, the stop-loss is cancelled without waiting.
+                        let filled = update.filled > 0;
+                        engine.on_broker_message(a.id, update).await?;
                         // Any order of this client moved, whoever placed it: reload the books and the positions now.
                         engine.db.books_changed();
-                        let _ = engine.refresh_positions();
+                        if filled { engine.positions_after_fill(a.clone()); } // positions are not part of the messages
+                        engine.resync.notify_one();
+                        engine.funds_soon(a.clone()); // margin shown and checked stays current
                     }
                 }
             }
@@ -122,10 +147,35 @@ async fn run(engine: &Arc<Engine>, a: &Account) -> Result<()> {
     }
 }
 
+/// Both brokers answer the connection with 401 or 403 when the token is invalid or expired.
+fn token_refused(e: &anyhow::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    matches!(e.downcast_ref::<Error>(), Some(Error::Http(reply)) if [401, 403].contains(&reply.status().as_u16()))
+}
+
+impl Engine {
+    /// Marks an account as logged out once its broker has turned its session away, so that the screen says so
+    /// and nothing more is sent with it. A newer login is left alone.
+    pub(crate) fn drop_ended_sessions(&self) {
+        for (id, session) in self.brokers.take_ended() {
+            let Ok(a) = self.db.account(id) else { continue };
+            if a.session != session || !a.logged_in() { continue; }
+            match self.db.set_session(id, "") {
+                Ok(()) => {
+                    tracing::warn!("{}: the broker has ended this login; log in again", a.name);
+                    self.account_changed(id);
+                }
+                Err(e) => tracing::error!("{}: could not mark the account as logged out: {e:#}", a.name),
+            }
+        }
+    }
+}
+
 /// Keeps one stream per logged-in real account, and replaces it after a new login.
 pub async fn supervise(engine: Arc<Engine>) {
     let mut running: HashMap<i64, (String, JoinHandle<()>)> = HashMap::new();
     loop {
+        engine.drop_ended_sessions();
         let accounts = engine.db.accounts().unwrap_or_default();
         let wanted: Vec<Account> = accounts.into_iter().filter(|a| a.broker != "fake" && a.logged_in()).collect();
         running.retain(|id, (session, task)| {
@@ -142,7 +192,10 @@ pub async fn supervise(engine: Arc<Engine>) {
                 engine.order_streams.lock().unwrap().remove(&a.id);
                 engine.db.positions_changed();
                 engine.db.books_changed();
-                if let Err(e) = result { tracing::warn!("{}: live updates stopped, polling instead: {e}", a.name); }
+                if let Err(e) = result {
+                    if token_refused(&e) { engine.brokers.session_over(&a); }
+                    tracing::warn!("{}: live updates stopped, polling instead: {e}", a.name);
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await; // back off before the supervisor retries
             })));
         }
@@ -163,5 +216,10 @@ mod tests {
         assert!(parse("zerodha", r#"{"type":"message","data":"hi"}"#).is_none());
         assert!(parse("angel", r#"{"order-status":"AB00","orderData":{"orderid":"","status":""}}"#).is_none());
         assert!(parse("angel", "pong").is_none());
+        // Cancelling an after-market order, however Angel words it.
+        for (code, status) in [("AB07", "cancelled after market order"), ("AB07", ""), ("AB02", "cancelled")] {
+            let m = format!(r#"{{"order-status":"{code}","orderData":{{"orderid":"3","status":"{status}"}}}}"#);
+            assert_eq!(parse("angel", &m).unwrap().status, "CANCELLED", "{code} {status}");
+        }
     }
 }
