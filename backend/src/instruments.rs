@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize, Serializer};
-use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashMap}, io::{Read, Write}, path::{Path, PathBuf}};
 
 pub const KITE_URL: &str = "https://api.kite.trade/instruments";
 pub const ANGEL_URL: &str = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json";
@@ -271,42 +271,69 @@ impl Master {
         hits.truncate(limit);
         hits
     }
-
-    /// One row per instrument, openable in Excel.
-    pub fn write_csv(&self, path: &Path) -> Result<()> {
-        let mut w = csv::Writer::from_path(path)?;
-        w.write_record(["id", "display", "exchange", "exchange_token", "kind", "tradable", "underlying", "name", "expiry", "strike", "option_type",
-            "tick_size", "max_lots_per_order", "zerodha_symbol", "zerodha_token", "zerodha_qty_per_lot",
-            "angel_symbol", "angel_token", "angel_qty_per_lot"])?;
-        let price = |v: i64| (v as f64 / SCALE).to_string();
-        for i in &self.items {
-            let leg = |l: &Option<Leg>| l.as_ref().map(|l| [l.symbol.clone(), l.token.clone(), l.qty_per_lot.to_string()]).unwrap_or_default();
-            let mut row = vec![i.id.clone(), i.display.clone(), i.exchange.clone(), i.exchange_token.clone(),
-                format!("{:?}", i.kind).to_uppercase(), i.tradable.to_string(), i.underlying.clone(), i.name.clone(),
-                i.expiry.map(|d| d.to_string()).unwrap_or_default(), i.strike.map(price).unwrap_or_default(),
-                i.option_type.map(|o| format!("{o:?}")).unwrap_or_default(), price(i.tick_size),
-                i.max_lots_per_order.map(|v| v.to_string()).unwrap_or_default()];
-            row.extend(leg(&i.zerodha));
-            row.extend(leg(&i.angel));
-            w.write_record(&row)?;
-        }
-        w.flush()?;
-        Ok(())
-    }
 }
 
 async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     Ok(client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
 }
 
-/// Today's master, using files already saved today unless `force` is set.
+/// The files are saved compressed, about a tenth of their size. Written beside and then renamed, so a half
+/// written file is never taken for a whole one.
+fn save_packed(path: &Path, bytes: &[u8]) -> Result<()> {
+    let part = path.with_extension("part");
+    let mut writer = flate2::write::GzEncoder::new(std::fs::File::create(&part)?, flate2::Compression::default());
+    writer.write_all(bytes)?;
+    writer.finish()?.sync_all()?;
+    std::fs::rename(&part, path)?;
+    Ok(())
+}
+
+fn read_packed(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path)?).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Removes every other day's folder, and anything in today's that is not one of its two files. Only folders
+/// named as a date are touched, so nothing else kept beside them can be lost.
+fn keep_only(dir: &Path, date: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() || NaiveDate::parse_from_str(&name, "%Y-%m-%d").is_err() { continue; }
+        if name != date {
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) { tracing::warn!("could not delete old instrument files {name}: {e}"); }
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            if !["zerodha.csv.gz", "angel.json.gz"].contains(&file.file_name().to_string_lossy().as_ref()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
+/// True if the saved file can stand for today. One fetched before 08:30 IST may still be the previous day's list,
+/// so from 08:30 on it is fetched again.
+fn still_good(path: &Path, date: &str) -> bool {
+    let Ok(saved) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
+    let ist = chrono::FixedOffset::east_opt(19_800).unwrap();
+    let ready = |t: chrono::DateTime<chrono::FixedOffset>| (t.format("%Y-%m-%d").to_string(), t.format("%H:%M").to_string());
+    let (now_day, now_time) = ready(chrono::Utc::now().with_timezone(&ist));
+    let (saved_day, saved_time) = ready(chrono::DateTime::<chrono::Utc>::from(saved).with_timezone(&ist));
+    !(now_day == date && now_time.as_str() >= "08:30" && (saved_day.as_str() < date || saved_time.as_str() < "08:30"))
+}
+
+/// Today's master, using files already saved today unless `force` is set. Once the new files are saved and
+/// checked, every earlier day's files are deleted.
 /// These files are public and need no login, so they are fetched directly, not through client proxies.
 pub async fn load(dir: PathBuf, date: String, force: bool, previous_total: usize) -> Result<Master> {
     let day = dir.join(&date);
-    let (kite_path, angel_path) = (day.join("zerodha.csv"), day.join("angel.json"));
-    let cached = !force && kite_path.exists() && angel_path.exists();
+    let (kite_path, angel_path) = (day.join("zerodha.csv.gz"), day.join("angel.json.gz"));
+    let cached = !force && still_good(&kite_path, &date) && still_good(&angel_path, &date);
     let (kite, angel) = if cached {
-        (tokio::fs::read(&kite_path).await?, tokio::fs::read(&angel_path).await?)
+        let (k, a) = (kite_path.clone(), angel_path.clone());
+        tokio::task::spawn_blocking(move || Ok::<_, anyhow::Error>((read_packed(&k)?, read_packed(&a)?))).await??
     } else {
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(180)).build()?;
         tokio::try_join!(download(&client, KITE_URL), download(&client, ANGEL_URL))?
@@ -320,12 +347,10 @@ pub async fn load(dir: PathBuf, date: String, force: bool, previous_total: usize
         }
         std::fs::create_dir_all(&day)?;
         if !cached {
-            std::fs::write(&kite_path, &kite)?;
-            std::fs::write(&angel_path, &angel)?;
+            save_packed(&kite_path, &kite)?;
+            save_packed(&angel_path, &angel)?;
         }
-        if !cached || !day.join("canonical.csv").exists() {
-            master.write_csv(&day.join("canonical.csv"))?;
-        }
+        keep_only(&dir, &date); // only after today's are safely saved
         Ok(master)
     }).await?
 }
@@ -344,6 +369,24 @@ mod tests {
 
     fn angel(token: &str, symbol: &str, name: &str, expiry: &str, lot: &str, kind: &str, ex: &str, tick: &str, freeze: &str) -> String {
         format!(r#"{{"token":"{token}","symbol":"{symbol}","name":"{name}","expiry":"{expiry}","strike":"-1.000000","lotsize":"{lot}","instrumenttype":"{kind}","exch_seg":"{ex}","tick_size":"{tick}","freeze_qty":"{freeze}"}}"#)
+    }
+
+    #[test]
+    fn old_days_are_deleted_and_today_is_kept_compressed() {
+        let dir = std::env::temp_dir().join(format!("te-inst-{}", uuid::Uuid::new_v4()));
+        for name in ["2026-12-18", "2026-12-19", "2026-12-20", "not-a-date"] { std::fs::create_dir_all(dir.join(name)).unwrap(); }
+        std::fs::write(dir.join("2026-12-19").join("angel.json"), "old").unwrap();
+        std::fs::write(dir.join("2026-12-20").join("canonical.csv"), "left over").unwrap();
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        let body = "token,symbol,expiry\n".repeat(5_000);
+        let saved = dir.join("2026-12-20").join("angel.json.gz");
+        save_packed(&saved, body.as_bytes()).unwrap();
+        keep_only(&dir, "2026-12-20");
+        assert_eq!(read_packed(&saved).unwrap(), body.as_bytes());
+        assert!(std::fs::metadata(&saved).unwrap().len() < body.len() as u64 / 10);
+        assert!(!dir.join("2026-12-18").exists() && !dir.join("2026-12-19").exists() && !dir.join("2026-12-20").join("canonical.csv").exists());
+        assert!(dir.join("not-a-date").exists() && dir.join("notes.txt").exists(), "only dated folders are touched");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

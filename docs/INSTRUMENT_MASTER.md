@@ -54,7 +54,7 @@ Prices are held as integers in units of 0.0000001 rupee, so tick checks have no 
 ## Daily life
 
 - Loaded at start-up; reloaded after 08:30 IST when the date changes; or on demand.
-- Raw files and `canonical.csv` are kept in `backend/data/instruments/<date>/`.
+- The two broker files are saved compressed in `instruments/<date>/` inside the data folder. Only the current day is kept: once a new day's files are downloaded and checked, the older ones are deleted. A list saved before 08:30 IST is fetched again from 08:30.
 - A download with far fewer instruments than before is rejected and the old list stays.
 - Exchange tokens can be reused after a contract expires, so an `id` is only safe for the current day.
   Saved orders keep their own symbol.

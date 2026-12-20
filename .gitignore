@@ -1,7 +1,13 @@
 target/
+backend/engine.log
+TradeExecutor-Setup.exe
+desktop/gen/
 node_modules/
 dist/
 .env
 *.db
 *.db-*
 data/
+*.parquet
+*.parquet.part
+*.db.lock

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, FormControlLabel, Switch } from "@mui/material";
 import RefreshIcon from "@mui/icons-material/Refresh";
-import { api, type Account, type Holdings, type Position } from "./api";
+import { api, type Account, type Holdings, type Position, type Streams } from "./api";
 import Sheet, { type Column } from "./Sheet";
 
 type Row = Partial<Position> & {
@@ -84,20 +84,22 @@ function totals(shown: Row[]) {
   );
 }
 
-type Props = { visible: boolean; accounts: Account[]; holdings: Record<string, Holdings>; onError: (m: string) => void };
+type Props = { visible: boolean; accounts: Account[]; holdings: Record<string, Holdings>; streams: Streams; onError: (m: string) => void };
 
-export default function Positions({ visible, accounts, holdings, onError }: Props) {
+export default function Positions({ visible, accounts, holdings, streams, onError }: Props) {
   const [auto, setAuto] = useState(true);
   const refresh = () => api("/positions/refresh", undefined, "POST").catch((e) => onError(e.message));
 
-  // The brokers are only asked while this sheet is open; the server paces the calls.
+  // With the live order stream connected, positions are re-read when an order changes and prices come from the
+  // market feed, so this is only a slow backup. Without the stream it asks every 3 seconds, as before.
+  const liveOrders = streams.orders.length > 0;
   useEffect(() => {
     if (!visible) return;
     void refresh();
     if (!auto) return;
-    const t = setInterval(refresh, 3000);
+    const t = setInterval(refresh, liveOrders ? 60000 : 3000);
     return () => clearInterval(t);
-  }, [visible, auto]);
+  }, [visible, auto, liveOrders]);
 
   const rows = useMemo(() => accounts.flatMap((a): Row[] => {
     const h = holdings[a.id];
@@ -116,7 +118,9 @@ export default function Positions({ visible, accounts, holdings, onError }: Prop
       toolbar={
         <>
           <Button variant="outlined" color="inherit" startIcon={<RefreshIcon />} onClick={refresh}>Refresh</Button>
-          <FormControlLabel control={<Switch size="small" checked={auto} onChange={(e) => setAuto(e.target.checked)} />} label="Every 3 seconds" />
+          <FormControlLabel control={<Switch size="small" checked={auto} onChange={(e) => setAuto(e.target.checked)} />} label={liveOrders ? "Backup every 60 s" : "Every 3 seconds"} />
+          <span className={"live-pill " + (streams.prices ? "on" : "")} title="Prices from Angel One's market data feed">{streams.prices ? "Live prices" : "Prices not live"}</span>
+          <span className={"live-pill " + (liveOrders ? "on" : "")} title="Order updates pushed by the broker">{liveOrders ? "Live orders" : "Orders not live"}</span>
           <span className="note">{loggedIn} clients logged in</span>
         </>
       } />

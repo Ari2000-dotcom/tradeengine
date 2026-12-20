@@ -10,6 +10,8 @@ import FilterAltOffIcon from "@mui/icons-material/FilterAltOff";
 import SearchIcon from "@mui/icons-material/Search";
 import ViewColumnIcon from "@mui/icons-material/ViewColumn";
 import FileDownloadIcon from "@mui/icons-material/FileDownload";
+import InboxOutlinedIcon from "@mui/icons-material/InboxOutlined";
+import { useAppearance } from "./ThemeMode";
 
 export type Value = string | number | boolean | null;
 
@@ -50,8 +52,7 @@ type Props<R> = {
   onError?: (message: string) => void;
 };
 
-const ROW = 26;
-const GUTTER = 46;
+const GUTTER = 40;
 
 const textOf = <R,>(c: Column<R>, row: R) => {
   if (c.text) return c.text(row);
@@ -116,10 +117,12 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
   const [filterAt, setFilterAt] = useState<{ el: HTMLElement; key: string } | null>(null);
   const [columnsAt, setColumnsAt] = useState<HTMLElement | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const { row: ROW, size } = useAppearance().prefs;
+  const scale = Math.max(1, size); // columns widen with larger text
   const dragging = useRef(false);
 
   const shown = columns.filter((c) => !hidden.includes(c.key));
-  const width = (c: Column<R>) => widths[c.key] ?? c.width;
+  const width = (c: Column<R>) => Math.round((widths[c.key] ?? c.width) * scale);
   const total = GUTTER + shown.reduce((n, c) => n + width(c), 0);
 
   const view = useMemo(() => {
@@ -138,7 +141,8 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
     return out;
   }, [rows, columns, filters, search, sort]);
 
-  const virtual = useVirtualizer({ count: view.length, getScrollElement: () => scroller.current, estimateSize: () => ROW, overscan: 12 });
+  const virtual = useVirtualizer({ count: view.length, getScrollElement: () => scroller.current, estimateSize: () => ROW, overscan: 14 });
+  useEffect(() => virtual.measure(), [ROW]); // the user changed the row height
   const items = virtual.getVirtualItems();
   const before = items[0]?.start ?? 0;
   const after = virtual.getTotalSize() - (items[items.length - 1]?.end ?? 0);
@@ -266,7 +270,8 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
         for (let c = 0; c < wide; c++) {
           const row = view[box.r1 + r], column = shown[box.c1 + c];
           const value = single ? block[0][0] : block[r][c];
-          if (row && column?.edit && value !== undefined) await save(row, column, value.trim());
+          // A blank pasted over a saved secret would erase it.
+          if (row && column?.edit && value !== undefined && !(value.trim() === "" && column.edit.hidden)) await save(row, column, value.trim());
         }
     })();
   };
@@ -286,7 +291,7 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
     e.preventDefault();
     e.stopPropagation();
     const start = e.clientX, initial = width(c);
-    const move = (m: MouseEvent) => setWidths((w) => ({ ...w, [c.key]: Math.max(48, initial + m.clientX - start) }));
+    const move = (m: MouseEvent) => setWidths((w) => ({ ...w, [c.key]: Math.max(48, initial + m.clientX - start) / scale }));
     const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
@@ -312,7 +317,7 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
   const amount = (n: number) => n.toLocaleString("en-IN", { maximumFractionDigits: 2 });
 
   return (
-    <div className="sheet">
+    <div className="sheet" data-sheet={name}>
       <div className="toolbar">
         {toolbar}
         <Box sx={{ flex: 1 }} />
@@ -329,7 +334,7 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
       {summary && <div className="summary">{summary(view)}</div>}
 
       <div className="grid" ref={scroller} tabIndex={0} role="grid" aria-label={name} aria-rowcount={view.length} onKeyDown={keys} onCopy={copy} onPaste={paste}>
-        <div style={{ width: total }}>
+        <div style={{ width: total, minWidth: "100%" }}>
           <div className="head">
             <div className="line letters">
               <div className="gutter" />
@@ -375,7 +380,7 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
                   const pending = saving[pendingKey(id, c.key)];
                   const tone = c.tone?.(row);
                   return (
-                    <div key={c.key} role="gridcell" aria-selected={selected}
+                    <div key={c.key} role="gridcell" data-col={c.key} aria-selected={selected}
                       className={["cell", c.number && "num", i === 0 && "frozen", selected && "selected", current && "current", c.edit && "editable", pending !== undefined && "saving", tone && "tone-" + tone].filter(Boolean).join(" ")}
                       style={{ width: width(c) }}
                       onMouseDown={(e) => {
@@ -414,11 +419,11 @@ function SheetImpl<R>({ name, columns, rows, rowId, empty, toolbar, summary, onA
           })}
           <div style={{ height: after }} />
         </div>
-        {!view.length && <div className="empty">{rows.length ? "No rows match the filters." : empty}</div>}
+        {!view.length && <div className="empty"><span className="empty-icon" aria-hidden="true"><InboxOutlinedIcon /></span>{rows.length ? "No rows match the filters." : empty}</div>}
       </div>
 
       <div className="status">
-        <span>{view.length === rows.length ? `${rows.length} rows` : `${view.length} of ${rows.length} rows (filtered)`}</span>
+        <span>{view.length === rows.length ? `${rows.length} ${rows.length === 1 ? "row" : "rows"}` : `${view.length} of ${rows.length} rows (filtered)`}</span>
         <Box sx={{ flex: 1 }} />
         {numbers > 0 && <><span>Average: {amount(sum / numbers)}</span><span>Sum: {amount(sum)}</span></>}
         {count > 0 && <span>Count: {count}</span>}

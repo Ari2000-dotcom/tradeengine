@@ -1,35 +1,31 @@
-/** Light / dark: the provider, and the sun-and-moon switch. */
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { flushSync } from "react-dom";
-import { Tooltip } from "@mui/material";
+/** Holds the user's look settings, and the buttons that change them. */
+import { createContext, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { IconButton, Tooltip } from "@mui/material";
 import CssBaseline from "@mui/material/CssBaseline";
 import { ThemeProvider } from "@mui/material/styles";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
-import { themes, type Mode } from "./theme";
+import { apply, DEFAULTS, load, THEMES, type Prefs } from "./appearance";
+import { makeTheme } from "./theme";
 
-const Context = createContext({ mode: "light" as Mode, toggle: () => {} });
-
-/** index.html has already set this from the saved choice or the computer's setting, so there is no flash. */
-const initial = (): Mode => (document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+const Context = createContext({ prefs: DEFAULTS, change: (_: Partial<Prefs>) => {}, reset: () => {} });
+export const useAppearance = () => useContext(Context);
 
 export function ThemeMode({ children }: { children: ReactNode }) {
-  const [mode, setMode] = useState<Mode>(initial);
+  const [prefs, setPrefs] = useState<Prefs>(load);
+  const theme = useMemo(() => makeTheme(prefs), [prefs]);
 
-  useEffect(() => { document.documentElement.dataset.theme = mode; }, [mode]);
+  useLayoutEffect(() => apply(prefs), [prefs]);
 
-  const toggle = () => {
-    const next: Mode = mode === "light" ? "dark" : "light";
-    localStorage.setItem("theme", next);
-    const apply = () => { document.documentElement.dataset.theme = next; flushSync(() => setMode(next)); };
-    // Cross-fades the whole screen where the browser can; otherwise switches at once.
-    if (document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) document.startViewTransition(apply);
-    else apply();
-  };
+  const value = useMemo(() => ({
+    prefs,
+    change: (next: Partial<Prefs>) => setPrefs((old) => ({ ...old, ...next })),
+    reset: () => setPrefs(DEFAULTS),
+  }), [prefs]);
 
   return (
-    <Context.Provider value={{ mode, toggle }}>
-      <ThemeProvider theme={themes[mode]}>
+    <Context.Provider value={value}>
+      <ThemeProvider theme={theme}>
         <CssBaseline enableColorScheme />
         {children}
       </ThemeProvider>
@@ -37,16 +33,16 @@ export function ThemeMode({ children }: { children: ReactNode }) {
   );
 }
 
+/** Quick light / dark. The full set of choices is in the Appearance panel. */
 export function ThemeSwitch() {
-  const { mode, toggle } = useContext(Context);
-  const dark = mode === "dark";
+  const { prefs, change } = useAppearance();
+  const dark = THEMES[prefs.theme].mode === "dark";
   return (
     <Tooltip title={dark ? "Switch to light" : "Switch to dark"}>
-      <button type="button" role="switch" aria-checked={dark} aria-label="Dark mode" className="themeswitch" onClick={toggle}>
-        <LightModeOutlinedIcon />
-        <DarkModeOutlinedIcon />
-        <span className="knob">{dark ? <DarkModeOutlinedIcon /> : <LightModeOutlinedIcon />}</span>
-      </button>
+      <IconButton size="small" role="switch" aria-checked={dark} aria-label="Dark mode"
+        onClick={() => change({ theme: dark ? "light" : "charcoal", custom: {} })}>
+        {dark ? <LightModeOutlinedIcon fontSize="small" /> : <DarkModeOutlinedIcon fontSize="small" />}
+      </IconButton>
     </Tooltip>
   );
 }
